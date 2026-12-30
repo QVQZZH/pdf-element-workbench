@@ -81,13 +81,52 @@ async def test_model_connection(req: TestConnectionRequest) -> TestConnectionRes
 
     headers = {"Content-Type": "application/json"}
     if req.api_key:
-        headers["Authorization"] = f"Bearer {req.api_key}"
+        headers["Authorization"] = f"Bearer {req.api_key.strip()}"
 
     models_url = base if base.endswith("/models") else f"{base}/models"
     chat_url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+    is_dashscope = "dashscope" in base.lower()
 
+    timeout = httpx.Timeout(30.0, connect=15.0)
     try:
-        async with httpx.AsyncClient(timeout=12.0) as client:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+            # When the user already specified a model name, verify via a minimal chat ping first
+            # (faster and verifies both auth AND exact model ID on DashScope/DeepSeek/vLLM)
+            if req.model.strip():
+                model_name = req.model.strip()
+                payload: dict = {
+                    "model": model_name,
+                    "max_tokens": 8,
+                    "temperature": 0,
+                    "messages": [{"role": "user", "content": "回复OK"}],
+                }
+                if is_dashscope:
+                    payload["enable_thinking"] = False
+                else:
+                    payload["chat_template_kwargs"] = {"enable_thinking": False}
+
+                ping = await client.post(chat_url, headers=headers, json=payload)
+                if ping.status_code == 400:
+                    payload.pop("enable_thinking", None)
+                    payload.pop("chat_template_kwargs", None)
+                    ping = await client.post(chat_url, headers=headers, json=payload)
+
+                latency = int((time.perf_counter() - t0) * 1000)
+                if ping.status_code == 200:
+                    return TestConnectionResponse(
+                        ok=True,
+                        latency_ms=latency,
+                        message=f"连接成功！模型 {model_name} 响应正常",
+                        available_models=[model_name],
+                    )
+                err_body = ping.text[:220].replace("\n", " ")
+                return TestConnectionResponse(
+                    ok=False,
+                    latency_ms=latency,
+                    message=f"接口返回 HTTP {ping.status_code}：{err_body}",
+                )
+
+            # No model name provided: query /models list
             resp = await client.get(models_url, headers=headers)
             latency = int((time.perf_counter() - t0) * 1000)
             if resp.status_code == 200:
@@ -104,41 +143,25 @@ async def test_model_connection(req: TestConnectionRequest) -> TestConnectionRes
                     message=msg,
                     available_models=model_ids[:30],
                 )
-            # Some gateways don't expose /models; try a minimal chat ping if model name is provided
-            if req.model:
-                ping = await client.post(
-                    chat_url,
-                    headers=headers,
-                    json={
-                        "model": req.model,
-                        "max_tokens": 4,
-                        "messages": [{"role": "user", "content": "ping"}],
-                    },
-                )
-                latency = int((time.perf_counter() - t0) * 1000)
-                if ping.status_code == 200:
-                    return TestConnectionResponse(
-                        ok=True,
-                        latency_ms=latency,
-                        message=f"模型 {req.model} 对话接口连通正常",
-                        available_models=[req.model],
-                    )
-                return TestConnectionResponse(
-                    ok=False,
-                    latency_ms=latency,
-                    message=f"接口返回 HTTP {ping.status_code}: {ping.text[:160]}",
-                )
             return TestConnectionResponse(
                 ok=False,
                 latency_ms=latency,
-                message=f"/models 返回 HTTP {resp.status_code}，请检查 Base URL 或 API Key",
+                message=f"/models 返回 HTTP {resp.status_code}：{resp.text[:180]}",
             )
-    except Exception as exc:
+    except httpx.TimeoutException as exc:
         latency = int((time.perf_counter() - t0) * 1000)
         return TestConnectionResponse(
             ok=False,
             latency_ms=latency,
-            message=f"无法连接服务：{exc}",
+            message=f"请求超时 ({type(exc).__name__})：海外服务器连接该 API 超过 30 秒无响应，请检查 URL 或尝试国际节点",
+        )
+    except Exception as exc:
+        latency = int((time.perf_counter() - t0) * 1000)
+        detail = str(exc).strip() or repr(exc)
+        return TestConnectionResponse(
+            ok=False,
+            latency_ms=latency,
+            message=f"无法连接服务 ({type(exc).__name__})：{detail}",
         )
 
 

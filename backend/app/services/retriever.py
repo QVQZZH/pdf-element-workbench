@@ -218,13 +218,17 @@ async def expand_fields_with_llm(
                 "response_format": {"type": "json_object"},
             }
             if model_cfg.disable_thinking:
-                payload["chat_template_kwargs"] = {"enable_thinking": False}
+                if "dashscope" in url.lower():
+                    payload["enable_thinking"] = False
+                else:
+                    payload["chat_template_kwargs"] = {"enable_thinking": False}
 
-            async with httpx.AsyncClient(timeout=20.0) as client:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(25.0, connect=12.0), follow_redirects=True) as client:
                 resp = await client.post(url, json=payload, headers=headers)
                 if resp.status_code >= 400:
-                    # Retry without response_format / chat_template_kwargs for wider OpenAI-compat servers
+                    # Retry without response_format / thinking flags for wider OpenAI-compat servers
                     payload.pop("response_format", None)
+                    payload.pop("enable_thinking", None)
                     payload.pop("chat_template_kwargs", None)
                     resp = await client.post(url, json=payload, headers=headers)
                 resp.raise_for_status()
