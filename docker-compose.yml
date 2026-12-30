@@ -1,0 +1,70 @@
+services:
+  backend:
+    build: ./backend
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    volumes:
+      - pdf_tmp:/tmp/pdf_element_workbench
+    restart: unless-stopped
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "5173:80"
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+  # ===== Optional Plan A Local GPU Model Services (start with: docker compose --profile gpu up -d) =====
+  vllm-qwen:
+    image: vllm/vllm-openai:latest
+    profiles: ["gpu"]
+    ports:
+      - "8003:8000"
+    environment:
+      - HUGGING_FACE_HUB_TOKEN=${HF_TOKEN:-}
+    command: >
+      --model Qwen/Qwen3-8B
+      --served-model-name Qwen3-8B
+      --max-model-len 16384
+      --gpu-memory-utilization 0.45
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  tei-embedding:
+    image: ghcr.io/huggingface/text-embeddings-inference:1.6
+    profiles: ["gpu"]
+    ports:
+      - "8002:80"
+    command: --model-id Qwen/Qwen3-Embedding-0.6B --max-client-batch-size 64
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  tei-reranker:
+    image: ghcr.io/huggingface/text-embeddings-inference:1.6
+    profiles: ["gpu"]
+    ports:
+      - "8005:80"
+    command: --model-id BAAI/bge-reranker-v2-m3
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+volumes:
+  pdf_tmp:
