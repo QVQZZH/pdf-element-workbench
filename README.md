@@ -3,8 +3,9 @@ title: PDF Element Extraction Workbench
 emoji: 📄
 colorFrom: blue
 colorTo: indigo
-sdk: docker
-app_port: 7860
+sdk: gradio
+sdk_version: 5.9.1
+app_file: server.py
 pinned: false
 ---
 
@@ -22,20 +23,18 @@ pinned: false
 
 ---
 
-## 一键部署到 Hugging Face Spaces（0 元、免绑信用卡）
+## 一键部署到 Hugging Face Spaces（0 元、免绑信用卡，Gradio 免费 SDK）
 
-本项目根目录已内置 **Hugging Face Spaces Docker SDK 单容器 `Dockerfile`**（默认暴露 `7860` 端口、非 root 运行、内置思源黑体中文字库与前端静态资源）：
+本项目已预编译 Vue 3 前端静态包至 `backend/static/`，并通过根目录 `app.py` + `packages.txt` + `requirements.txt` 直接适配 **Hugging Face 免费的 Gradio SDK（CPU basic · 2 vCPU · 16 GB RAM · Free）**：
 
-1. 登录 [Hugging Face Spaces](https://huggingface.co/new-space)，填写 Space 名称，SDK 选择 **Docker（Blank）**，硬件选择免费的 **CPU basic (2 vCPU · 16 GB RAM · Free)**，点击创建。
-2. 将本 GitHub 仓库同步/推送至新建的 Space 仓库（或直接用下面 3 行命令镜像推送）：
+1. 打开 [Hugging Face 新建 Space](https://huggingface.co/new-space)，填写 Space 名称（如 `pdf-workbench`），SDK 选择 **Gradio → Blank**，硬件选择免费的 **CPU basic**，点击 **Create Space**。
+2. 在本地终端推送本仓库到你的 Space：
    ```bash
-   git clone https://github.com/<你的用户名>/pdf-element-workbench.git
+   git clone https://github.com/QVQZZH/pdf-element-workbench.git
    cd pdf-element-workbench
-   git push https://huggingface.co/spaces/<你的HF用户名>/<你的Space名> main --force
+   git push https://huggingface.co/spaces/QVQZZH/pdf-workbench main --force
    ```
-3. 等待约 2~3 分钟自动构建完成后，即可获得永久免费的 `https://<你的HF用户名>-<你的Space名>.hf.space` 外网访问链接！
-   - 默认以「本地试跑模式」启动，打开即可直接上传 PDF 或点「加载 10 页示例合同」测试；
-   - 点击右上角「模型配置」可随时切回 **OpenAI 兼容大模型**（如阿里云百炼、DeepSeek 或你暴露的外网 Qwen API）。
+3. 等待约 2 分钟构建完成变为 **Running**，访问 `https://qvqzzh-pdf-workbench.hf.space` 即可直接上传 PDF 测试！
 
 ---
 

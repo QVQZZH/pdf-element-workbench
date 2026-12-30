@@ -349,6 +349,7 @@ def _mount_frontend_spa() -> None:
     candidates: list[Path] = []
     if settings.static_dir:
         candidates.append(Path(settings.static_dir))
+    candidates.append(Path(__file__).resolve().parents[1] / "static")
     candidates.append(Path("/app/static"))
     candidates.append(Path(__file__).resolve().parents[2] / "frontend" / "dist")
 
