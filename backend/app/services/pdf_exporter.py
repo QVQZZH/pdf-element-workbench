@@ -232,6 +232,8 @@ def export_annotated_pdf(
                 note_parts.append(ev.verification_note)
             if ev and ev.reason:
                 note_parts.append(ev.reason)
+            if not ev and f_res.not_found_reason:
+                note_parts.append(f_res.not_found_reason)
             if f_res.alternatives:
                 alt_pages = "、".join(f"P{a.page_no}" for a in f_res.alternatives if a.page_no)
                 if alt_pages:

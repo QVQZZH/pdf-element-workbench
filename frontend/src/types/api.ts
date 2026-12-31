@@ -8,10 +8,14 @@ export interface TocEntry {
 
 export interface DocumentStats {
   total_pages: number
+  parse_mode: 'lazy_unparsed' | 'indexed'
   digital_pages: number
   ocr_pages: number
+  ocr_processed_pages: number
   complex_table_pages: number
+  upload_elapsed_ms: number
   parse_elapsed_ms: number
+  detected_doc_type: string
 }
 
 export interface UploadDocumentResponse {
@@ -55,6 +59,12 @@ export interface FieldInput {
   color: string
 }
 
+export interface SuggestFieldsResponse {
+  doc_type: string
+  summary: string
+  suggested_fields: FieldInput[]
+}
+
 export interface EvidenceItem {
   value: string
   normalized_value?: string | null
@@ -74,6 +84,7 @@ export interface FieldExtractionResult {
   hint: string
   color: string
   status: 'found' | 'not_found' | 'error'
+  not_found_reason?: string
   primary: EvidenceItem | null
   alternatives: EvidenceItem[]
   candidate_pages: number[]

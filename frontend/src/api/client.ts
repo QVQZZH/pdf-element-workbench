@@ -1,11 +1,14 @@
 import type {
   BBox,
+  DocumentStats,
   FieldExtractionResult,
   FieldInput,
   FieldTemplate,
   ModelConfig,
   ProgressEventData,
+  SuggestFieldsResponse,
   TestConnectionResponse,
+  TocEntry,
   UploadDocumentResponse,
 } from '../types/api'
 
@@ -61,8 +64,8 @@ export async function uploadPdfDocument(
     body: form,
   })
   if (!resp.ok) {
-    const err = await resp.json().catch(() => ({ detail: `上传解析失败 (${resp.status})` }))
-    throw new Error(err.detail || `上传解析失败 (${resp.status})`)
+    const err = await resp.json().catch(() => ({ detail: `上传失败 (${resp.status})` }))
+    throw new Error(err.detail || `上传失败 (${resp.status})`)
   }
   return resp.json()
 }
@@ -76,12 +79,29 @@ export async function loadSampleDocument(): Promise<UploadDocumentResponse> {
   return resp.json()
 }
 
+export async function suggestDocumentFields(
+  docId: string,
+  modelConfig: ModelConfig,
+): Promise<SuggestFieldsResponse> {
+  const resp = await fetch(`${API_BASE}/documents/${docId}/suggest-fields`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model_config_override: modelConfig }),
+  })
+  if (!resp.ok) {
+    const err = await resp.json().catch(() => ({ detail: `智能识别字段失败 (${resp.status})` }))
+    throw new Error(err.detail || '智能识别字段失败')
+  }
+  return resp.json()
+}
+
 export function getOriginalPdfUrl(docId: string): string {
   return `${API_BASE}/documents/${docId}/file`
 }
 
 export interface StreamHandlers {
   onProgress: (data: ProgressEventData) => void
+  onDocStats?: (payload: { stats: DocumentStats; toc: TocEntry[] }) => void
   onFieldResult: (result: FieldExtractionResult) => void
   onDone: (summary: { total_elapsed_ms: number; refined_complex_pages?: number[] }) => void
 }
@@ -100,7 +120,7 @@ export async function extractFieldsStream(
     body: JSON.stringify({
       fields,
       model_config_override: modelConfig,
-      top_k_chunks: 5,
+      top_k_chunks: 6,
       incremental,
     }),
     signal,
@@ -137,6 +157,8 @@ export async function extractFieldsStream(
       const parsed = JSON.parse(dataStr)
       if (eventName === 'progress') {
         handlers.onProgress(parsed)
+      } else if (eventName === 'doc_stats') {
+        handlers.onDocStats?.(parsed)
       } else if (eventName === 'field_result') {
         handlers.onFieldResult(parsed)
       } else if (eventName === 'done') {

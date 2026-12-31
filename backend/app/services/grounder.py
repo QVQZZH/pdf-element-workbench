@@ -6,16 +6,17 @@ import fitz
 from rapidfuzz import fuzz
 
 from app.schemas import BBox, ParsedPage, TextLine
+from app.services.parser import ensure_page_lines_loaded
 from app.services.store import CachedDocument
 
-_NORM_STRIP_RE = re.compile(r"[\s\u3000\t\r\n]+")
+_NORM_STRIP_RE = re.compile(r"[\s\u3000\xa0\t\r\n|]+")
 
 
 def _normalize_with_map(text: str) -> tuple[str, list[int]]:
-    """Strip whitespace and normalize full-width punctuation while tracking original char indices."""
+    """Strip whitespace/table-pipes and normalize punctuation while tracking original char indices."""
     norm_chars: list[str] = []
     idx_map: list[int] = []
-    trans = {"：": ":", "（": "(", "）": ")", "，": ",", "￥": "¥", "．": "."}
+    trans = {"：": ":", "（": "(", "）": ")", "，": ",", "￥": "¥", "．": ".", "；": ";"}
     for i, ch in enumerate(text):
         if _NORM_STRIP_RE.match(ch):
             continue
@@ -24,10 +25,32 @@ def _normalize_with_map(text: str) -> tuple[str, list[int]]:
     return "".join(norm_chars), idx_map
 
 
-def _merge_char_boxes_by_line(
-    char_entries: list[tuple[str, BBox]],
-) -> list[BBox]:
-    """Group matched character boxes by line_id so multi-line quotes produce clean separate rects."""
+def _merge_collinear_boxes(boxes: list[BBox]) -> list[BBox]:
+    """Merge boxes sitting on the same horizontal baseline so justified CJK text isn't split into fragments."""
+    if len(boxes) <= 1:
+        return boxes
+
+    sorted_b = sorted(boxes, key=lambda b: (round((b[1] + b[3]) / 2.0 / 5.0) * 5.0, b[0]))
+    merged: list[BBox] = [sorted_b[0]]
+
+    for cur in sorted_b[1:]:
+        prev = merged[-1]
+        prev_yc = (prev[1] + prev[3]) / 2.0
+        cur_yc = (cur[1] + cur[3]) / 2.0
+        # Same visual row and reasonable horizontal proximity (< 36pt gap)
+        if abs(cur_yc - prev_yc) <= 6.0 and (cur[0] - prev[2]) <= 36.0:
+            merged[-1] = (
+                round(min(prev[0], cur[0]), 2),
+                round(min(prev[1], cur[1]), 2),
+                round(max(prev[2], cur[2]), 2),
+                round(max(prev[3], cur[3]), 2),
+            )
+        else:
+            merged.append(cur)
+    return merged
+
+
+def _merge_char_boxes_by_line(char_entries: list[tuple[str, BBox]]) -> list[BBox]:
     by_line: dict[str, list[BBox]] = {}
     order: list[str] = []
     for line_id, box in char_entries:
@@ -47,7 +70,7 @@ def _merge_char_boxes_by_line(
                 round(max(b[3] for b in boxes) + 1.0, 2),
             )
         )
-    return rects
+    return _merge_collinear_boxes(rects)
 
 
 def _fuzzy_find_span(haystack: str, needle: str) -> tuple[int, int] | None:
@@ -57,16 +80,33 @@ def _fuzzy_find_span(haystack: str, needle: str) -> tuple[int, int] | None:
     if pos != -1:
         return pos, pos + len(needle)
 
-    # Partial ratio sliding match for minor OCR noise (e.g. comma vs period, 1 char diff)
     nlen = len(needle)
     if nlen < 2 or len(haystack) < 2:
         return None
+
+    # For very long multi-line quotes (> 60 chars), anchor by matching prefix + suffix!
+    if nlen > 55:
+        head = needle[:20]
+        tail = needle[-16:]
+        h_pos = haystack.find(head)
+        if h_pos != -1:
+            t_pos = haystack.find(tail, h_pos + len(head) // 2)
+            if t_pos != -1 and (t_pos + len(tail) - h_pos) <= int(nlen * 1.4):
+                return h_pos, t_pos + len(tail)
+
     best_score = 0.0
     best_span: tuple[int, int] | None = None
-    min_w = max(2, int(nlen * 0.8))
-    max_w = min(len(haystack), int(nlen * 1.25) + 2)
+    min_w = max(2, int(nlen * 0.82))
+    max_w = min(len(haystack), int(nlen * 1.22) + 2)
 
-    for w in range(min_w, max_w + 1):
+    # Bound sliding search cost on huge pages
+    if (max_w - min_w + 1) * len(haystack) > 45_000:
+        step = max(1, (max_w - min_w) // 4)
+        widths = list(range(min_w, max_w + 1, step))
+    else:
+        widths = list(range(min_w, max_w + 1))
+
+    for w in widths:
         for start in range(0, len(haystack) - w + 1):
             sub = haystack[start : start + w]
             score = fuzz.ratio(needle, sub)
@@ -78,18 +118,26 @@ def _fuzzy_find_span(haystack: str, needle: str) -> tuple[int, int] | None:
     return best_span if best_score >= 76.0 else None
 
 
+def _strip_annotation_suffix(val: str) -> str:
+    """Strip LLM-added explanatory brackets like '248,679,250.24元（合同估算价）' when searching raw PDF text."""
+    s = re.sub(r"[（(][^）)]*(?:估算价|最高投标限价|最高限价|预算|控制价|招标代理|注[:：])[^）)]*[）)]$", "", val.strip())
+    return s.strip()
+
+
 def ground_evidence_bboxes(
     doc: CachedDocument,
     page_no: int | None,
     line_ids: list[str],
     exact_quote: str,
     fallback_value: str = "",
+    ocr_service_url: str = "",
 ) -> tuple[int | None, list[BBox]]:
     """
-    Map LLM-returned (page_no, line_ids, exact_quote) back to precise word/substring PDF bboxes.
-    Supports both digital pages (via PyMuPDF search_for + char_boxes) and scanned OCR pages.
+    On-demand sub-line / multi-line PDF bounding box grounder:
+    - Lazily loads `lines` & `char_boxes` ONLY for `page_no` if not yet loaded.
+    - Merges collinear fragments on justified CJK text.
+    - Highlights complete multi-line spans (e.g. 4-line addresses or clauses).
     """
-    # Infer page_no from line_ids if missing
     if page_no is None and line_ids:
         m = re.match(r"P(\d+)-L\d+", line_ids[0])
         if m:
@@ -98,6 +146,8 @@ def ground_evidence_bboxes(
     if page_no is None or page_no < 1 or page_no > len(doc.pages):
         return page_no, []
 
+    ensure_page_lines_loaded(doc, [page_no], ocr_service_url=ocr_service_url)
+
     parsed_page: ParsedPage = doc.pages[page_no - 1]
     line_map: dict[str, tuple[int, TextLine]] = {
         ln.line_id: (idx, ln) for idx, ln in enumerate(parsed_page.lines)
@@ -105,51 +155,35 @@ def ground_evidence_bboxes(
 
     target_lines: list[TextLine] = []
     if line_ids:
-        seen: set[str] = set()
-        for lid in line_ids:
-            if lid in line_map:
-                idx, ln = line_map[lid]
-                if lid not in seen:
-                    target_lines.append(ln)
-                    seen.add(lid)
-                # Include next adjacent line to handle quotes wrapping across line breaks
-                if idx + 1 < len(parsed_page.lines):
-                    nxt = parsed_page.lines[idx + 1]
-                    if nxt.line_id not in seen:
-                        target_lines.append(nxt)
-                        seen.add(nxt.line_id)
+        indices: list[int] = [line_map[lid][0] for lid in line_ids if lid in line_map]
+        if indices:
+            # Include continuous span from min cited line to max cited line + 1 continuation line
+            lo = max(0, min(indices))
+            hi = min(len(parsed_page.lines) - 1, max(indices) + 1)
+            if hi - lo <= 10:
+                target_lines = parsed_page.lines[lo : hi + 1]
+            else:
+                seen: set[str] = set()
+                for idx in indices:
+                    for k in (idx, min(idx + 1, len(parsed_page.lines) - 1)):
+                        ln = parsed_page.lines[k]
+                        if ln.line_id not in seen:
+                            target_lines.append(ln)
+                            seen.add(ln.line_id)
 
-    # If line_ids missed, search across all lines on this page
     if not target_lines:
         target_lines = list(parsed_page.lines)
 
-    quotes_to_try = [q.strip() for q in (exact_quote, fallback_value) if q and q.strip()]
+    clean_val = _strip_annotation_suffix(fallback_value)
+    # Prefer longer complete quote/value first so multi-line addresses aren't clipped to line 1!
+    candidates_raw = [q.strip() for q in (exact_quote, clean_val, fallback_value) if q and q.strip()]
+    # If clean_val is substantially longer than exact_quote and appears to be a multi-line span, try clean_val first
+    if clean_val and exact_quote and len(clean_val) > len(exact_quote) + 8 and len(line_ids) >= 2:
+        quotes_to_try = [clean_val, exact_quote.strip()]
+    else:
+        quotes_to_try = list(dict.fromkeys(candidates_raw))
 
-    # Strategy 1: On digital pages, PyMuPDF search_for clipped to the exact target lines is sub-pixel accurate
-    if parsed_page.source == "digital" and target_lines and quotes_to_try:
-        try:
-            pdf = fitz.open(doc.pdf_path)
-            try:
-                f_page = pdf[page_no - 1]
-                clip = fitz.Rect(
-                    min(ln.bbox[0] for ln in target_lines) - 6,
-                    min(ln.bbox[1] for ln in target_lines) - 4,
-                    max(ln.bbox[2] for ln in target_lines) + 6,
-                    max(ln.bbox[3] for ln in target_lines) + 4,
-                )
-                for q in quotes_to_try:
-                    hits = f_page.search_for(q, clip=clip)
-                    if hits:
-                        return page_no, [
-                            (round(r.x0 - 1.5, 2), round(r.y0 - 1.0, 2), round(r.x1 + 1.5, 2), round(r.y1 + 1.0, 2))
-                            for r in hits[:4]
-                        ]
-            finally:
-                pdf.close()
-        except Exception:
-            pass
-
-    # Strategy 2: Normalized fuzzy substring alignment over character boxes (works for OCR & cross-line quotes!)
+    # Strategy 1: Normalized character-box alignment across target_lines (handles multi-line wraps & spaced CJK "招 标 人"!)
     combined_chars: list[str] = []
     combined_entries: list[tuple[str, BBox]] = []
     for ln in target_lines:
@@ -177,10 +211,35 @@ def ground_evidence_bboxes(
             if matched_entries:
                 return page_no, _merge_char_boxes_by_line(matched_entries)
 
-    # Strategy 3: Fallback to the exact cited line_ids bboxes (never empty if line_ids valid)
+    # Strategy 2: Clipped PyMuPDF native search_for on digital pages
+    if parsed_page.source == "digital" and target_lines and quotes_to_try:
+        try:
+            pdf = fitz.open(doc.pdf_path)
+            try:
+                f_page = pdf[page_no - 1]
+                clip = fitz.Rect(
+                    min(ln.bbox[0] for ln in target_lines) - 8,
+                    min(ln.bbox[1] for ln in target_lines) - 6,
+                    max(ln.bbox[2] for ln in target_lines) + 8,
+                    max(ln.bbox[3] for ln in target_lines) + 6,
+                )
+                for q in quotes_to_try:
+                    hits = f_page.search_for(q, clip=clip)
+                    if hits:
+                        raw_boxes: list[BBox] = [
+                            (round(r.x0 - 1.5, 2), round(r.y0 - 1.0, 2), round(r.x1 + 1.5, 2), round(r.y1 + 1.0, 2))
+                            for r in hits[:8]
+                        ]
+                        return page_no, _merge_collinear_boxes(raw_boxes)
+            finally:
+                pdf.close()
+        except Exception:
+            pass
+
+    # Strategy 3: Fallback to cited line_ids bboxes
     if line_ids:
         direct_boxes = [line_map[lid][1].bbox for lid in line_ids if lid in line_map]
         if direct_boxes:
-            return page_no, direct_boxes
+            return page_no, _merge_collinear_boxes(direct_boxes)
 
     return page_no, []

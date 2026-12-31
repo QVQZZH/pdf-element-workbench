@@ -20,10 +20,17 @@ class ParsedPage(BaseModel):
     page_no: int
     width: float
     height: float
-    source: Literal["digital", "ocr", "hybrid"]
+    source: Literal["unparsed", "digital", "ocr", "hybrid"] = "unparsed"
+    needs_ocr: bool = False
+    raw_text: str = ""
+    compact_text: str = ""
+    is_blank_template: bool = False
+    is_summary_page: bool = False
+    data_density: float = 0.0
     avg_confidence: float = 1.0
     is_complex_table: bool = False
     refined_markdown: str | None = None
+    lines_loaded: bool = False
     lines: list[TextLine] = Field(default_factory=list)
 
 
@@ -35,10 +42,14 @@ class TocEntry(BaseModel):
 
 class DocumentStats(BaseModel):
     total_pages: int
-    digital_pages: int
-    ocr_pages: int
+    parse_mode: Literal["lazy_unparsed", "indexed"] = "lazy_unparsed"
+    digital_pages: int = 0
+    ocr_pages: int = 0
+    ocr_processed_pages: int = 0
     complex_table_pages: int = 0
+    upload_elapsed_ms: int = 0
     parse_elapsed_ms: int = 0
+    detected_doc_type: str = ""
 
 
 class UploadDocumentResponse(BaseModel):
@@ -50,15 +61,15 @@ class UploadDocumentResponse(BaseModel):
 
 
 class ModelConfig(BaseModel):
-    # "openai" for real OpenAI-compatible LLM (vLLM/Qwen/Ollama/OpenAI),
-    # "local_demo" for zero-LLM fast heuristic demo mode so users can test end-to-end immediately
+    # "openai" for real OpenAI-compatible LLM (vLLM/Qwen/Ollama/DashScope/DeepSeek),
+    # "local_demo" for zero-LLM fast heuristic mode
     engine_mode: Literal["openai", "local_demo"] = "openai"
 
     llm_base_url: str = "http://127.0.0.1:8003/v1"
     llm_api_key: str = "EMPTY"
     llm_model: str = "Qwen3-8B"
     temperature: float = 0.0
-    max_tokens: int = 2048
+    max_tokens: int = 2500
     disable_thinking: bool = True
 
     # Optional semantic embedding endpoint (OpenAI-compatible /embeddings)
@@ -89,6 +100,16 @@ class FieldInput(BaseModel):
     color: str = "#F59E0B"
 
 
+class SuggestFieldsRequest(BaseModel):
+    model_config_override: ModelConfig = Field(default_factory=ModelConfig)
+
+
+class SuggestFieldsResponse(BaseModel):
+    doc_type: str
+    summary: str
+    suggested_fields: list[FieldInput] = Field(default_factory=list)
+
+
 class EvidenceItem(BaseModel):
     value: str
     normalized_value: str | None = None
@@ -108,6 +129,7 @@ class FieldExtractionResult(BaseModel):
     hint: str = ""
     color: str = "#F59E0B"
     status: Literal["found", "not_found", "error"] = "not_found"
+    not_found_reason: str = ""
     primary: EvidenceItem | None = None
     alternatives: list[EvidenceItem] = Field(default_factory=list)
     candidate_pages: list[int] = Field(default_factory=list)
@@ -119,7 +141,7 @@ class FieldExtractionResult(BaseModel):
 class ExtractRequest(BaseModel):
     fields: list[FieldInput]
     model_config_override: ModelConfig = Field(default_factory=ModelConfig)
-    top_k_chunks: int = 5
+    top_k_chunks: int = 6
     incremental: bool = False
 
 

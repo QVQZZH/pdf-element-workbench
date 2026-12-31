@@ -11,9 +11,12 @@ import {
   Play,
   Plus,
   Save,
+  Settings2,
   Sparkles,
   Trash2,
+  Wand2,
   X,
+  Zap,
 } from 'lucide-vue-next'
 import { computed, ref } from 'vue'
 import type {
@@ -21,6 +24,7 @@ import type {
   FieldExtractionResult,
   FieldInput,
   FieldTemplate,
+  ModelConfig,
   ProgressEventData,
   UploadDocumentResponse,
 } from '../types/api'
@@ -38,7 +42,10 @@ const PALETTE = [
 
 const props = defineProps<{
   docInfo: UploadDocumentResponse | null
+  modelConfig: ModelConfig
   uploading: boolean
+  suggestingFields: boolean
+  docSummaryNote: string
   templates: FieldTemplate[]
   activeTemplateId: string
   fields: FieldInput[]
@@ -53,6 +60,8 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'uploadFile', file: File): void
   (e: 'loadSample'): void
+  (e: 'autoSuggestFields'): void
+  (e: 'openModelConfig'): void
   (e: 'applyTemplate', tpl: FieldTemplate): void
   (e: 'saveCustomTemplate', name: string): void
   (e: 'update:fields', fields: FieldInput[]): void
@@ -161,7 +170,7 @@ function applyBatchPaste() {
 }
 
 function promptSaveTemplate() {
-  const name = window.prompt('请输入自定义模板名称（例如：工程总包合同模板）：')
+  const name = window.prompt('请输入自定义模板名称（例如：工程总包招标模板）：')
   if (name && name.trim()) {
     emit('saveCustomTemplate', name.trim())
   }
@@ -189,7 +198,7 @@ function toggleAltDrawer(fieldId: string) {
 <template>
   <aside class="left-pane">
     <div class="workbench-scroll">
-      <!-- 1. PDF Upload & Parse Summary -->
+      <!-- 1. Zero-Compute Instant PDF Upload -->
       <section class="section-card">
         <div
           class="upload-box"
@@ -201,10 +210,10 @@ function toggleAltDrawer(fieldId: string) {
           <div class="upload-box-top">
             <div>
               <div style="font-weight: 700; font-size: 13px; color: var(--ink-primary)">
-                {{ docInfo ? '已载入合同 / 招标 PDF' : '上传多页 PDF 文档' }}
+                {{ docInfo ? '文档已秒级挂载（按需懒加载解析）' : '上传多页 PDF 文档（秒级挂载，零预解析浪费）' }}
               </div>
               <div class="upload-hint">
-                支持数字版、扫描件及混合 PDF，自动逐页分流加速
+                上传时不跑全量解析与 OCR；仅在点击提取时按需扫描骨架并定位候选页坐标
               </div>
             </div>
             <input
@@ -225,7 +234,7 @@ function toggleAltDrawer(fieldId: string) {
               @click="fileInputRef?.click()"
             >
               <FileUp :size="14" />
-              {{ uploading ? '双轨解析中...' : docInfo ? '更换 PDF' : '选择 PDF 文件' }}
+              {{ uploading ? '读取中...' : docInfo ? '更换 PDF' : '选择 PDF 文件' }}
             </button>
 
             <button
@@ -236,28 +245,57 @@ function toggleAltDrawer(fieldId: string) {
               @click="emit('loadSample')"
             >
               <Sparkles :size="13" />
-              加载 10 页示例合同（含扫描页）
+              加载 10 页示例合同
+            </button>
+
+            <button
+              v-if="docInfo"
+              id="btn-auto-suggest-fields"
+              type="button"
+              class="btn btn-sm"
+              style="border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent); font-weight: 600"
+              :disabled="suggestingFields || extracting"
+              title="0 样本读取文档首页与目录，自动识别文种并生成最适合该文件的提取字段"
+              @click="emit('autoSuggestFields')"
+            >
+              <Wand2 :size="13" />
+              {{ suggestingFields ? '识别文种中...' : 'AI 识别文种并推荐字段' }}
             </button>
           </div>
 
           <div v-if="docInfo" class="parse-stats-row tabular-nums">
-            <span class="mini-tag">总计 {{ docInfo.stats.total_pages }} 页</span>
-            <span class="mini-tag ok">数字直提 {{ docInfo.stats.digital_pages }} 页</span>
-            <span v-if="docInfo.stats.ocr_pages > 0" class="mini-tag warn">
-              OCR 扫描 {{ docInfo.stats.ocr_pages }} 页
-            </span>
-            <span v-if="docInfo.stats.complex_table_pages > 0" class="mini-tag">
-              复杂表页 {{ docInfo.stats.complex_table_pages }} 页
-            </span>
-            <span class="mini-tag">解析耗时 {{ (docInfo.stats.parse_elapsed_ms / 1000).toFixed(2) }}s</span>
+            <span class="mini-tag">共 {{ docInfo.stats.total_pages }} 页</span>
+            <template v-if="docInfo.stats.parse_mode === 'lazy_unparsed'">
+              <span class="mini-tag ok">
+                <Zap :size="11" />
+                懒加载待命（0 算力消耗 · 挂载 {{ docInfo.stats.upload_elapsed_ms }}ms）
+              </span>
+            </template>
+            <template v-else>
+              <span v-if="docInfo.stats.detected_doc_type" class="mini-tag ok">
+                {{ docInfo.stats.detected_doc_type }}
+              </span>
+              <span class="mini-tag">数字页 {{ docInfo.stats.digital_pages }}</span>
+              <span v-if="docInfo.stats.ocr_pages > 0" class="mini-tag warn">
+                扫描页 {{ docInfo.stats.ocr_pages }}（按需识别 {{ docInfo.stats.ocr_processed_pages }}）
+              </span>
+              <span class="mini-tag">骨架耗时 {{ (docInfo.stats.parse_elapsed_ms / 1000).toFixed(2) }}s</span>
+            </template>
+          </div>
+
+          <div
+            v-if="docSummaryNote"
+            style="font-size: 11.5px; color: #1e40af; background: #eff6ff; padding: 6px 9px; border-radius: 6px; border: 1px solid #bfdbfe"
+          >
+            {{ docSummaryNote }}
           </div>
         </div>
       </section>
 
-      <!-- 2. Dynamic Field Configuration -->
+      <!-- 2. Zero-Shot Dynamic Field Configuration -->
       <section class="section-card">
         <div class="section-header">
-          <span class="section-title">提取字段配置（支持动态多字段）</span>
+          <span class="section-title">提取字段配置（0 样本任意自定义字段）</span>
           <div style="display: flex; gap: 4px">
             <button
               id="btn-batch-paste"
@@ -300,7 +338,7 @@ function toggleAltDrawer(fieldId: string) {
             v-model="batchText"
             rows="4"
             class="textarea-std"
-            placeholder="每行一个字段，支持用冒号附带说明/排除项，例如：&#10;合同总金额：含税总价，排除保证金&#10;违约金比例：逾期违约金上限&#10;质保期"
+            placeholder="每行一个任意自定义字段（不写说明也可 0 样本自动检索），例如：&#10;最高投标限价&#10;计划工期&#10;项目经理职称要求&#10;安全生产费用比例"
           />
           <div style="display: flex; justify-content: flex-end; gap: 6px">
             <button type="button" class="btn btn-sm" @click="showBatchPaste = false">取消</button>
@@ -322,13 +360,13 @@ function toggleAltDrawer(fieldId: string) {
             <input
               :value="field.name"
               class="input-bare name-input"
-              placeholder="字段名（如：合同总金额）"
+              placeholder="任意字段名（如：最高投标限价 / 计划工期）"
               @input="updateFieldProp(idx, 'name', ($event.target as HTMLInputElement).value)"
             />
             <input
               :value="field.hint"
               class="input-bare hint-input"
-              placeholder="说明/排除项（选填）"
+              placeholder="说明（选填，不填也可0样本自适应）"
               @input="updateFieldProp(idx, 'hint', ($event.target as HTMLInputElement).value)"
             />
             <button
@@ -344,8 +382,25 @@ function toggleAltDrawer(fieldId: string) {
 
         <button id="btn-add-field" type="button" class="btn btn-subtle btn-sm" @click="addField">
           <Plus :size="13" />
-          添加自定义字段
+          添加任意自定义字段
         </button>
+
+        <!-- Engine Mode Visibility Banner -->
+        <div
+          v-if="modelConfig.engine_mode === 'local_demo'"
+          style="display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 10px; border-radius: 6px; background: var(--warning-soft); border: 1px solid #fde68a; font-size: 11.5px; color: #92400e"
+        >
+          <span>当前为「本地规则试跑」，复杂长文档建议开启大模型 0 样本模式</span>
+          <button
+            type="button"
+            class="btn btn-sm"
+            style="padding: 2px 8px; font-size: 11.5px; font-weight: 600"
+            @click="emit('openModelConfig')"
+          >
+            <Settings2 :size="12" />
+            配置大模型
+          </button>
+        </div>
 
         <div class="extract-action-bar">
           <button
@@ -356,7 +411,7 @@ function toggleAltDrawer(fieldId: string) {
             @click="emit('runExtract', false)"
           >
             <Play :size="14" />
-            {{ extracting ? '正在检索与消歧抽取...' : '开始智能提取并高亮定位' }}
+            {{ extracting ? '正在按需扫描与 0 样本抽取...' : '开始按需解析与 0 样本提取' }}
           </button>
 
           <button
@@ -364,7 +419,7 @@ function toggleAltDrawer(fieldId: string) {
             id="btn-run-incremental"
             type="button"
             class="btn btn-sm"
-            title="仅对新增或修改的字段快速增量提取，无需重跑已提取字段"
+            title="复用已扫描骨架，仅对新增或修改的字段快速增量提取"
             @click="emit('runExtract', true)"
           >
             增量提取新字段
@@ -394,12 +449,12 @@ function toggleAltDrawer(fieldId: string) {
             </span>
           </span>
           <span v-if="lastElapsedMs !== null" class="upload-hint tabular-nums">
-            耗时 {{ (lastElapsedMs / 1000).toFixed(2) }}s
+            总耗时 {{ (lastElapsedMs / 1000).toFixed(2) }}s
           </span>
         </div>
 
         <div v-if="orderedResults.length === 0" class="upload-hint" style="padding: 8px 2px">
-          配置好上方提取字段后，点击「开始智能提取并高亮定位」，提取结果与页码定位（如 P31）将在此展示。
+          上传 PDF 后可填写任意字段（或点击上方「AI 识别文种并推荐字段」），点击提取后才会按需扫描文档并在右侧高亮定位。
         </div>
 
         <div v-else class="result-list">
@@ -492,7 +547,7 @@ function toggleAltDrawer(fieldId: string) {
                 {{
                   res.status === 'error'
                     ? res.error_message || '调用异常'
-                    : res.primary?.value || '未在原文中检出该要素'
+                    : res.primary?.value || res.not_found_reason || '未在原文中检出该要素'
                 }}
               </div>
               <button
@@ -511,10 +566,10 @@ function toggleAltDrawer(fieldId: string) {
 
             <div v-if="res.primary" class="result-meta-line">
               <span>
-                {{ res.primary.verification_note || res.primary.reason }}
+                {{ res.primary.reason || res.primary.verification_note }}
               </span>
               <span v-if="res.refined_complex_pages.length > 0" class="mini-tag">
-                含复杂表精析 P{{ res.refined_complex_pages.join(',P') }}
+                复杂表精析 P{{ res.refined_complex_pages.join(',P') }}
               </span>
             </div>
 

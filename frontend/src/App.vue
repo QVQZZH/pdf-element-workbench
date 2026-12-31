@@ -9,6 +9,7 @@ import {
   loadSampleDocument,
   patchFieldResult,
   saveTemplate,
+  suggestDocumentFields,
   uploadPdfDocument,
 } from './api/client'
 import LeftWorkbench from './components/LeftWorkbench.vue'
@@ -31,10 +32,12 @@ const STORAGE_MODEL_KEY = 'pdf_workbench_model_config_v1'
 
 const docInfo = ref<UploadDocumentResponse | null>(null)
 const uploading = ref(false)
+const suggestingFields = ref(false)
+const docSummaryNote = ref('')
 const viewMode = ref<'interactive' | 'exported'>('interactive')
 
 const templates = ref<FieldTemplate[]>([])
-const activeTemplateId = ref('commercial_contract')
+const activeTemplateId = ref('universal_zero_shot')
 const fields = ref<FieldInput[]>([])
 const resultsMap = ref<Record<string, FieldExtractionResult>>({})
 
@@ -52,7 +55,7 @@ const modelConfig = ref<ModelConfig>({
   llm_api_key: 'EMPTY',
   llm_model: 'Qwen3-8B',
   temperature: 0,
-  max_tokens: 2048,
+  max_tokens: 2500,
   disable_thinking: true,
   embedding_base_url: '',
   embedding_api_key: 'EMPTY',
@@ -73,8 +76,7 @@ const exportedPdfUrl = ref<string | null>(null)
 const toastMessage = ref('')
 let toastTimer: number | null = null
 
-// Resizable split-pane width
-const leftWidth = ref(440)
+const leftWidth = ref(450)
 const isDraggingSplit = ref(false)
 
 const pdfUrl = computed(() => (docInfo.value ? getOriginalPdfUrl(docInfo.value.doc_id) : null))
@@ -92,7 +94,7 @@ function showToast(msg: string) {
   if (toastTimer) window.clearTimeout(toastTimer)
   toastTimer = window.setTimeout(() => {
     toastMessage.value = ''
-  }, 3200)
+  }, 3400)
 }
 
 function revokeExportUrl() {
@@ -112,7 +114,7 @@ onMounted(async () => {
       modelConfig.value = defaults
     }
   } catch {
-    // Keep sensible defaults
+    // keep defaults
   }
 
   try {
@@ -154,8 +156,8 @@ function handleSaveModelConfig(cfg: ModelConfig) {
   localStorage.setItem(STORAGE_MODEL_KEY, JSON.stringify(cfg))
   showToast(
     cfg.engine_mode === 'openai'
-      ? `已切换模型配置：${cfg.llm_model}`
-      : '已切换至本地快速试跑模式（无需外部模型）',
+      ? `已启用 0 样本大模型模式：${cfg.llm_model}`
+      : '已切换至本地快速试跑模式',
   )
 }
 
@@ -163,16 +165,17 @@ async function handleUploadFile(file: File) {
   uploading.value = true
   resultsMap.value = {}
   lastElapsedMs.value = null
+  docSummaryNote.value = ''
   viewMode.value = 'interactive'
   revokeExportUrl()
   try {
     const info = await uploadPdfDocument(file, modelConfig.value.ocr_service_url)
     docInfo.value = info
     showToast(
-      `解析完成：共 ${info.stats.total_pages} 页（数字 ${info.stats.digital_pages} / 扫描 ${info.stats.ocr_pages}），耗时 ${(info.stats.parse_elapsed_ms / 1000).toFixed(2)}s`,
+      `已秒级挂载（共 ${info.stats.total_pages} 页 · 耗时 ${info.stats.upload_elapsed_ms}ms，未消耗解析算力）`,
     )
   } catch (err) {
-    showToast(err instanceof Error ? err.message : '上传解析失败')
+    showToast(err instanceof Error ? err.message : '上传失败')
   } finally {
     uploading.value = false
   }
@@ -182,16 +185,46 @@ async function handleLoadSample() {
   uploading.value = true
   resultsMap.value = {}
   lastElapsedMs.value = null
+  docSummaryNote.value = ''
   viewMode.value = 'interactive'
   revokeExportUrl()
   try {
     const info = await loadSampleDocument()
     docInfo.value = info
-    showToast('已加载 10 页示例合同（含多金额干扰与第 8 页扫描报价表）')
+    showToast('已挂载 10 页示例合同（按需懒加载模式）')
   } catch (err) {
     showToast(err instanceof Error ? err.message : '加载示例失败')
   } finally {
     uploading.value = false
+  }
+}
+
+async function handleAutoSuggestFields() {
+  if (!docInfo.value) return
+  suggestingFields.value = true
+  try {
+    const res = await suggestDocumentFields(docInfo.value.doc_id, modelConfig.value)
+    if (res.suggested_fields.length > 0) {
+      fields.value = res.suggested_fields
+      activeTemplateId.value = ''
+      resultsMap.value = {}
+    }
+    if (docInfo.value) {
+      docInfo.value = {
+        ...docInfo.value,
+        stats: {
+          ...docInfo.value.stats,
+          parse_mode: 'indexed',
+          detected_doc_type: res.doc_type,
+        },
+      }
+    }
+    docSummaryNote.value = `识别文种：【${res.doc_type}】${res.summary ? ' — ' + res.summary : ''}`
+    showToast(`已自动适配「${res.doc_type}」的 ${res.suggested_fields.length} 个关键字段`)
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : '智能识别字段失败')
+  } finally {
+    suggestingFields.value = false
   }
 }
 
@@ -204,7 +237,7 @@ async function handleRunExtract(incremental: boolean) {
   }
 
   extracting.value = true
-  progress.value = { stage: 'init', percent: 5, message: '正在初始化提取任务...' }
+  progress.value = { stage: 'init', percent: 5, message: '正在启动按需骨架扫描与 0 样本提取...' }
   if (!incremental) {
     resultsMap.value = {}
   }
@@ -220,13 +253,21 @@ async function handleRunExtract(incremental: boolean) {
         onProgress: (p) => {
           progress.value = p
         },
+        onDocStats: (payload) => {
+          if (docInfo.value) {
+            docInfo.value = {
+              ...docInfo.value,
+              stats: payload.stats,
+              toc: payload.toc.length > 0 ? payload.toc : docInfo.value.toc,
+            }
+          }
+        },
         onFieldResult: (res) => {
           resultsMap.value = { ...resultsMap.value, [res.field_id]: res }
         },
         onDone: (summary) => {
           lastElapsedMs.value = summary.total_elapsed_ms
-          progress.value = { stage: 'done', percent: 100, message: '全部要素提取与定位完成' }
-          // Automatically jump to the first found field so the right PDF highlights immediately!
+          progress.value = { stage: 'done', percent: 100, message: '全部要素提取与坐标锚定完成' }
           const firstFound = validFields
             .map((f) => resultsMap.value[f.field_id])
             .find((r) => r?.status === 'found' && r.primary?.page_no)
@@ -242,7 +283,7 @@ async function handleRunExtract(incremental: boolean) {
         },
       },
     )
-    showToast('要素提取完成，点击任意 Pxx 标签即可在右侧定位高亮')
+    showToast('提取完成！点击任意 Pxx 标签即可在右侧定位高亮')
   } catch (err) {
     showToast(err instanceof Error ? err.message : '提取失败，请检查模型配置')
   } finally {
@@ -374,12 +415,11 @@ function handleExportJson() {
   URL.revokeObjectURL(url)
 }
 
-// Split pane drag resizing
 function startSplitResize(evt: MouseEvent) {
   evt.preventDefault()
   isDraggingSplit.value = true
   const onMove = (mEvt: MouseEvent) => {
-    leftWidth.value = Math.max(350, Math.min(680, mEvt.clientX))
+    leftWidth.value = Math.max(360, Math.min(680, mEvt.clientX))
   }
   const onUp = () => {
     isDraggingSplit.value = false
@@ -414,7 +454,10 @@ onBeforeUnmount(() => {
       <LeftWorkbench
         :style="{ width: `${leftWidth}px`, flexBasis: `${leftWidth}px`, flexShrink: 0 }"
         :doc-info="docInfo"
+        :model-config="modelConfig"
         :uploading="uploading"
+        :suggesting-fields="suggestingFields"
+        :doc-summary-note="docSummaryNote"
         :templates="templates"
         :active-template-id="activeTemplateId"
         :fields="fields"
@@ -426,6 +469,8 @@ onBeforeUnmount(() => {
         :drawing-field-id="drawingFieldId"
         @upload-file="handleUploadFile"
         @load-sample="handleLoadSample"
+        @auto-suggest-fields="handleAutoSuggestFields"
+        @open-model-config="modelModalOpen = true"
         @apply-template="applyTemplate"
         @save-custom-template="handleSaveCustomTemplate"
         @update:fields="fields = $event"

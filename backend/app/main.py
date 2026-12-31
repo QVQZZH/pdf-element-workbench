@@ -19,13 +19,16 @@ from app.schemas import (
     FieldTemplate,
     ModelConfig,
     PatchFieldRequest,
+    SuggestFieldsRequest,
+    SuggestFieldsResponse,
     TestConnectionRequest,
     TestConnectionResponse,
     UploadDocumentResponse,
 )
 from app.services.extractor import run_extraction_stream
-from app.services.parser import parse_pdf_document
+from app.services.parser import register_uploaded_pdf_lazy
 from app.services.pdf_exporter import export_annotated_pdf
+from app.services.retriever import suggest_fields_for_document
 from app.services.store import document_store
 from app.utils.chinese_amount import verify_amount_consistency
 
@@ -180,6 +183,11 @@ async def upload_document(
     file: UploadFile = File(...),
     ocr_service_url: str = Form(default=""),
 ) -> UploadDocumentResponse:
+    """
+    Zero-compute lazy upload (< 20ms):
+    Only saves the PDF and reads lightweight page dimensions & embedded bookmarks.
+    No OCR or full-text char-box parsing runs until the user triggers extraction or AI field discovery!
+    """
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="目前仅支持上传 PDF 文件（.pdf）")
 
@@ -191,17 +199,16 @@ async def upload_document(
     pdf_path.write_bytes(content)
 
     try:
-        cached = parse_pdf_document(
+        cached = register_uploaded_pdf_lazy(
             doc_id=doc_id,
             filename=file.filename,
             pdf_path=pdf_path,
-            ocr_service_url=ocr_service_url or settings.default_ocr_service_url,
         )
     except Exception as exc:
         if pdf_path.exists():
             pdf_path.unlink(missing_ok=True)
-        logger.exception("Failed to parse PDF %s", file.filename)
-        raise HTTPException(status_code=422, detail=f"PDF 解析失败：{exc}") from exc
+        logger.exception("Failed to read PDF header %s", file.filename)
+        raise HTTPException(status_code=422, detail=f"PDF 文件读取失败：{exc}") from exc
 
     document_store.save(cached)
     return UploadDocumentResponse(
@@ -215,18 +222,17 @@ async def upload_document(
 
 @app.post("/api/v1/documents/load-sample", response_model=UploadDocumentResponse)
 async def load_sample_document() -> UploadDocumentResponse:
-    """Generate and load a realistic multi-page Chinese commercial contract + scanned page for instant demo."""
+    """Generate and register a realistic multi-page Chinese commercial contract + scanned page with zero-compute lazy mode."""
     from scripts.generate_sample_pdf import generate_sample_contract_pdf
 
     doc_id = document_store.create_doc_id()
     pdf_path = settings.storage_dir / f"{doc_id}.pdf"
     generate_sample_contract_pdf(pdf_path)
 
-    cached = parse_pdf_document(
+    cached = register_uploaded_pdf_lazy(
         doc_id=doc_id,
         filename="示例_智慧园区信息化系统采购与实施合同（含多金额与扫描报价页）.pdf",
         pdf_path=pdf_path,
-        ocr_service_url=settings.default_ocr_service_url,
     )
     document_store.save(cached)
     return UploadDocumentResponse(
@@ -236,6 +242,18 @@ async def load_sample_document() -> UploadDocumentResponse:
         toc=cached.toc,
         page_sizes=[(p.width, p.height) for p in cached.pages],
     )
+
+
+@app.post("/api/v1/documents/{doc_id}/suggest-fields", response_model=SuggestFieldsResponse)
+async def suggest_document_fields_api(
+    doc_id: str,
+    req: SuggestFieldsRequest,
+) -> SuggestFieldsResponse:
+    """Zero-shot AI document type identification & tailored extraction field recommendation."""
+    doc = document_store.get(doc_id)
+    if not doc or not doc.pdf_path.exists():
+        raise HTTPException(status_code=404, detail="文档不存在或会话已过期，请重新上传")
+    return await suggest_fields_for_document(doc, req.model_config_override)
 
 
 @app.get("/api/v1/documents/{doc_id}/file")
