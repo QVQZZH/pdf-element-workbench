@@ -1,888 +1,445 @@
 from __future__ import annotations
 
 import base64
-import io
 import logging
 import re
+import threading
 import time
 import unicodedata
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-import fitz  # PyMuPDF
+import fitz
 import httpx
 import numpy as np
-from PIL import Image
 
 from app.schemas import BBox, DocumentStats, ModelConfig, ParsedPage, TextLine, TocEntry
 from app.services.store import CachedDocument, DocumentProfile, TextChunk
 
 logger = logging.getLogger(__name__)
+_OCR_ENGINE: Any = None
+_OCR_LOCK = threading.Lock()
 
-_LOCAL_OCR_ENGINE: Any = None
-
+_COMPAT_CJK_RE = re.compile(r"[\u2e80-\u2fd5\uf900-\ufaff]+")
+CJK_SPACE_COLLAPSE_RE = re.compile(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff：:])")
 TOC_LINE_RE = re.compile(
-    r"^\s*((?:第[一二三四五六七八九十百千\d]+[卷章节条款部分篇]|附件[一二三四五六七八九十\d]*|[一二三四五六七八九十]+、|[\d]+(?:\.[\d]+)*)\s*[^\n\.·…]{2,45}?)\s*[\.·…\-_\s]{2,}(\d{1,4})\s*$"
+    r"^\s*((?:第[一二三四五六七八九十百千\d]+[卷章节条款部分篇]|附件[一二三四五六七八九十\d]*|[一二三四五六七八九十]+、|\d+(?:\.\d+)*)\s*[^\n\.·…|]{2,45}?)\s*(?:[\.·…\-_|]+|\s{2,})[\.·…\-_|\s]*(\d{1,4})\s*$"
 )
 SECTION_HEADING_RE = re.compile(
-    r"^\s*(?:第[一二三四五六七八九十百千\d]+[卷章节条款部分篇]|附件[一二三四五六七八九十\d]+[：:\s]|投标人须知前附表|专用合同条款|通用合同条款|合同协议书|招标公告|采购公告|中标通知书|[一二三四五六七八九十]+、[^\n]{2,26}|[\d]+\.[\d]+(?:\.[\d]+)?\s*[\u4e00-\u9fa5]{2,24})[^\n]{0,30}$"
+    r"^\s*(?:第[一二三四五六七八九十百千\d]+[卷章节条款部分篇]|附件[一二三四五六七八九十\d]+[：:\s]|投标人须知前附表|专用合同条款|通用合同条款|合同协议书|第一部分\s*合同协议书|第三部分\s*专用合同条款|招标公告|采购公告|中标通知书|[一二三四五六七八九十]+、[^\n]{2,26}|\d+\.\d+(?:\.\d+)?\s*[\u4e00-\u9fff]{2,24})[^\n]{0,30}$"
 )
-
-# Collapse artificial spaces/newlines inserted inside CJK words like "招\n标\n人：" or "电  话："
-CJK_SPACE_COLLAPSE_RE = re.compile(r"(?<=[\u4e00-\u9fa5])\s+(?=[\u4e00-\u9fa5：:])")
-
-# Signals of unfilled blank contract/bid form templates ("人民币（大写）元(¥)", "____", bare "年 月 日")
 BLANK_TEMPLATE_PATTERNS = [
-    re.compile(r"人民币\s*[（(]大写[）)]\s*[元圆]\s*[（(]?[¥￥]\s*[）)]?"),
-    re.compile(r"_{3,}"),
-    re.compile(r"[（(]\s*(?:盖单位公章|盖单位章|签字|签字或盖章|发包人名称|承包人名称|投标人名称|某成员单位名称|联合体名称)\s*[）)]"),
+    re.compile(r"人民币\s*[（(]大写[）)]\s*[元圆]\s*[（(]?[¥￥]\s*[）)]?(?!\s*\d)"),
+    re.compile(r"_{4,}"),
+    re.compile(r"[（(]\s*(?:盖单位公章|盖单位章|发包人名称|承包人名称|投标人名称|某成员单位名称|联合体名称)\s*[）)]"),
     re.compile(r"(?:^|\s)年\s*月\s*日(?:\s|$)"),
-    re.compile(r"(?:格\s*式|格\s*怯|投标文件格式)"),
+    re.compile(r"投标文件格式"),
 ]
-
-# Signals of generic unpopulated boilerplate definitions
-GENERIC_BOILERPLATE_PATTERNS = [
-    re.compile(r"通用合同条款"),
-    re.compile(r"词语定义与解释"),
-    re.compile(r"由合同当事人在专用合同条款中约定"),
-]
-
-# Signals of concrete instantiated values (real numbers, dates, phone numbers, filled checkboxes)
+GENERIC_BOILERPLATE_PATTERNS = [re.compile(p) for p in (r"通用合同条款", r"词语定义与解释", r"由合同当事人在专用合同条款中约定")]
 CONCRETE_DATA_RE = re.compile(
-    r"(?:\d{2,}(?:,\d{3})*(?:\.\d+)?\s*(?:万元|亿元|元|日历天|天|个月|年|%)|20\d{2}\s*年\s*\d{1,2}\s*月|☑|0\d{2,3}-\d{7,8}|1[3-9]\d{9}|[零〇壹贰叁肆伍陆柒捌玖拾佰仟]{2,}[万亿]?元)"
+    r"(?:[¥￥]\s*\d[\d,]*(?:\.\d+)?|\d{2,}(?:,\d{3})*(?:\.\d+)?\s*(?:万元|亿元|元|日历天|天|个月|%)|20\d{2}\s*年\s*\d{1,2}\s*月|☑|0\d{2,3}-\d{7,8}|1[3-9]\d{9}|[零〇壹贰叁肆伍陆柒捌玖拾佰仟任值]{3,}[万亿]?[元圆])"
 )
+
+
+def _fold_cjk_unicode(text: str) -> str:
+    folded = _COMPAT_CJK_RE.sub(lambda m: unicodedata.normalize("NFKC", m.group(0)), text)
+    return unicodedata.normalize("NFC", folded).replace("\xa0", " ").replace("\u3000", " ")
 
 
 def compact_cjk_text(text: str) -> str:
-    """Normalize compatibility ideographs and collapse artificial intra-CJK whitespace."""
-    norm = unicodedata.normalize("NFC", text).replace("\xa0", " ").replace("\u3000", " ")
-    # Collapse single-char vertical stacks like "招\n标\n人：" -> "招标人："
-    prev = None
-    cur = norm
-    for _ in range(3):
-        if cur == prev:
-            break
-        prev = cur
-        cur = CJK_SPACE_COLLAPSE_RE.sub("", cur)
-    return cur
-
-
-def _get_local_ocr() -> Any:
-    global _LOCAL_OCR_ENGINE
-    if _LOCAL_OCR_ENGINE is None:
-        try:
-            from rapidocr_onnxruntime import RapidOCR
-
-            _LOCAL_OCR_ENGINE = RapidOCR()
-            logger.info("Initialized local RapidOCR (ONNXRuntime) engine.")
-        except Exception as exc:
-            logger.warning("RapidOCR unavailable: %s", exc)
-            _LOCAL_OCR_ENGINE = False
-    return _LOCAL_OCR_ENGINE if _LOCAL_OCR_ENGINE is not False else None
+    return CJK_SPACE_COLLAPSE_RE.sub("", _fold_cjk_unicode(text)) if text else ""
 
 
 def _is_garbled(text: str) -> bool:
-    if not text:
-        return False
-    total = len(text)
-    garbled = sum(1 for ch in text if ch == "\ufffd" or (0xE000 <= ord(ch) <= 0xF8FF))
-    return (garbled / max(total, 1)) > 0.20
+    return bool(text) and (sum(1 for c in text if c == "\ufffd" or (0xE000 <= ord(c) <= 0xF8FF)) / len(text)) > 0.20
+
+
+_WATERMARK_RE = re.compile(r"(?:CS)?扫描全能王(?:创建)?|CamScanner|3亿人都在用的扫描App", re.I)
+
+
+def _needs_ocr_check(raw_txt: str, img_ratio: float) -> bool:
+    clean = _WATERMARK_RE.sub("", raw_txt).strip()
+    return _is_garbled(clean) or (len(clean) < 25 and img_ratio >= 0.18)
 
 
 def _page_large_image_ratio(page: fitz.Page) -> float:
-    page_area = max(page.rect.width * page.rect.height, 1.0)
+    area_p = max(page.rect.width * page.rect.height, 1.0)
     covered = 0.0
     try:
         for info in page.get_image_info(xrefs=False):
-            bbox = info.get("bbox")
-            if not bbox:
-                continue
-            rect = fitz.Rect(bbox) & page.rect
-            if rect.is_empty:
-                continue
-            # Ignore tiny decorative logos/icons (< 3% of page area)
-            area = rect.width * rect.height
-            if area / page_area < 0.03:
-                continue
-            covered += area
+            if bb := info.get("bbox"):
+                r = fitz.Rect(bb) & page.rect
+                if not r.is_empty and (r.width * r.height) / area_p >= 0.03:
+                    covered += r.width * r.height
     except Exception:
         return 0.0
-    return min(covered / page_area, 1.0)
+    return min(covered / area_p, 1.0)
 
 
-def _normalize_pdf_char(ch: str) -> str:
-    if ch in ("\xa0", "\u3000"):
-        return " "
-    if ch in ("\u2010", "\u2011", "\u2012", "\u2013"):
-        return "-"
-    norm = unicodedata.normalize("NFC", ch)
-    return norm if len(norm) == 1 else ch
-
-
-def _extract_digital_lines(page: fitz.Page, page_no: int) -> list[TextLine]:
-    """
-    On-demand fine-grained line & character bbox extractor (ONLY called for shortlisted candidate pages!).
-    Merges horizontally adjacent spans/blocks on the same visual row so multi-column tables
-    (e.g. `1.1.2 | 招标人 | 名称：纳雍县农业农村局`) read naturally left-to-right on a single line.
-    """
-    raw = page.get_text("rawdict", flags=fitz.TEXT_PRESERVE_WHITESPACE)
-    fragments: list[tuple[float, float, str, BBox, list[BBox]]] = []
-
-    for block in raw.get("blocks", []):
-        if block.get("type") != 0:
-            continue
-        for line in block.get("lines", []):
-            chars: list[str] = []
-            char_boxes: list[BBox] = []
-            for span in line.get("spans", []):
-                for ch_obj in span.get("chars", []):
-                    c = ch_obj.get("c", "")
-                    cb = ch_obj.get("bbox")
-                    if not c or not cb:
-                        continue
-                    chars.append(_normalize_pdf_char(c))
-                    char_boxes.append((float(cb[0]), float(cb[1]), float(cb[2]), float(cb[3])))
-            raw_joined = "".join(chars)
-            text = raw_joined.strip()
-            if not text:
-                continue
-            left_trim = len(raw_joined) - len(raw_joined.lstrip())
-            right_trim = len(raw_joined.rstrip())
-            trimmed_boxes = char_boxes[left_trim:right_trim]
-            if not trimmed_boxes:
-                continue
-            line_bbox: BBox = (
-                min(b[0] for b in trimmed_boxes),
-                min(b[1] for b in trimmed_boxes),
-                max(b[2] for b in trimmed_boxes),
-                max(b[3] for b in trimmed_boxes),
-            )
-            yc = (line_bbox[1] + line_bbox[3]) / 2.0
-            fragments.append((yc, line_bbox[0], text, line_bbox, trimmed_boxes))
-
-    if not fragments:
+def _estimate_char_boxes(text: str, bbox: BBox) -> list[BBox]:
+    if not text:
         return []
+    x0, y0, x1, y1 = bbox
+    ws = [1.0 if ord(c) > 127 else 0.55 for c in text]
+    tot, span_w, cur, out = sum(ws) or 1.0, max(x1 - x0, 1.0), x0, []
+    for w in ws:
+        cw = span_w * (w / tot)
+        out.append((round(cur, 2), round(y0, 2), round(cur + cw, 2), round(y1, 2)))
+        cur += cw
+    return out
 
-    # Group fragments on the same visual horizontal row (within 5pt vertical center tolerance)
-    fragments.sort(key=lambda item: (item[0], item[1]))
-    rows: list[list[tuple[float, float, str, BBox, list[BBox]]]] = []
-    for frag in fragments:
-        placed = False
+
+def _cluster_rows(frags: list[tuple[float, float, str, BBox, float]], page_no: int, y_tol: float = 5.5) -> list[TextLine]:
+    if not frags:
+        return []
+    frags.sort(key=lambda f: (f[0], f[1]))
+    rows: list[list[tuple[float, float, str, BBox, float]]] = []
+    for frag in frags:
         for row in rows:
-            avg_yc = sum(f[0] for f in row) / len(row)
-            if abs(frag[0] - avg_yc) <= 5.0:
+            if abs(frag[0] - sum(x[0] for x in row) / len(row)) <= y_tol:
                 row.append(frag)
-                placed = True
                 break
-        if not placed:
+        else:
             rows.append([frag])
 
     lines: list[TextLine] = []
     for idx, row in enumerate(rows, start=1):
         row.sort(key=lambda f: f[1])
-        if len(row) == 1:
-            _, _, text, bbox, cboxes = row[0]
-        else:
-            # Join cells on the same visual table row with a space separator + synthetic space box
-            merged_chars: list[str] = []
-            merged_boxes: list[BBox] = []
-            for r_i, (_, _, t_part, b_part, cb_part) in enumerate(row):
-                if r_i > 0:
-                    prev_b = row[r_i - 1][3]
-                    gap = b_part[0] - prev_b[2]
-                    sep = " | " if gap > 22.0 else (" " if gap > 5.0 else "")
-                    for s_ch in sep:
-                        merged_chars.append(s_ch)
-                        merged_boxes.append((prev_b[2], min(prev_b[1], b_part[1]), b_part[0], max(prev_b[3], b_part[3])))
-                merged_chars.append(t_part)
-                merged_boxes.extend(cb_part)
-            text = "".join(merged_chars)
-            bbox = (
-                min(f[3][0] for f in row),
-                min(f[3][1] for f in row),
-                max(f[3][2] for f in row),
-                max(f[3][3] for f in row),
-            )
-            cboxes = merged_boxes
-
-        lines.append(
-            TextLine(
-                line_id=f"P{page_no:02d}-L{idx:02d}",
-                page_no=page_no,
-                text=text,
-                bbox=bbox,
-                char_boxes=cboxes,
-                confidence=1.0,
-            )
-        )
+        parts, cboxes = [], []
+        for r_i, (_, _, txt, bb, _) in enumerate(row):
+            if r_i > 0:
+                pb = row[r_i - 1][3]
+                sep = " | " if (bb[0] - pb[2]) > 22.0 else (" " if (bb[0] - pb[2]) > 5.0 else "")
+                if sep:
+                    parts.append(sep)
+                    cboxes.extend([(pb[2], min(pb[1], bb[1]), max(pb[2] + 0.5, bb[0]), max(pb[3], bb[3]))] * len(sep))
+            parts.append(txt)
+            cboxes.extend(_estimate_char_boxes(txt, bb))
+        bbox: BBox = (round(min(f[3][0] for f in row), 2), round(min(f[3][1] for f in row), 2), round(max(f[3][2] for f in row), 2), round(max(f[3][3] for f in row), 2))
+        conf = round(sum(f[4] for f in row) / len(row), 4)
+        lines.append(TextLine(line_id=f"P{page_no:02d}-L{idx:02d}", page_no=page_no, text="".join(parts), bbox=bbox, char_boxes=cboxes, confidence=conf))
     return lines
 
 
-def _estimate_char_boxes(text: str, line_bbox: BBox) -> list[BBox]:
-    if not text:
-        return []
-    x0, y0, x1, y1 = line_bbox
-    weights = [1.0 if ord(ch) > 127 else 0.55 for ch in text]
-    total_w = sum(weights) or 1.0
-    span_w = max(x1 - x0, 1.0)
-    boxes: list[BBox] = []
-    cursor = x0
-    for w in weights:
-        cw = span_w * (w / total_w)
-        boxes.append((round(cursor, 2), round(y0, 2), round(cursor + cw, 2), round(y1, 2)))
-        cursor += cw
-    return boxes
+def _extract_digital_lines(page: fitz.Page, page_no: int) -> list[TextLine]:
+    frags: list[tuple[float, float, str, BBox, float]] = []
+    for blk in page.get_text("dict").get("blocks", []):
+        if blk.get("type") != 0:
+            continue
+        for ln in blk.get("lines", []):
+            spans = [(t, b) for s in ln.get("spans", []) if (t := _fold_cjk_unicode(s.get("text", "")).strip()) and (b := s.get("bbox"))]
+            if spans:
+                bb: BBox = (float(min(b[0] for _, b in spans)), float(min(b[1] for _, b in spans)), float(max(b[2] for _, b in spans)), float(max(b[3] for _, b in spans)))
+                frags.append(((bb[1] + bb[3]) / 2.0, bb[0], "".join(t for t, _ in spans), bb, 1.0))
+    return _cluster_rows(frags, page_no, y_tol=5.0)
 
 
-def _ocr_single_page_local(img_bytes: bytes, page_no: int, dpi: int) -> tuple[list[TextLine], float]:
+def _get_local_ocr() -> Any:
+    global _OCR_ENGINE
+    if _OCR_ENGINE is None:
+        try:
+            from rapidocr_onnxruntime import RapidOCR
+
+            _OCR_ENGINE = RapidOCR(use_cls=False, det_limit_type="max", det_limit_side_len=640, rec_batch_num=3)
+        except Exception as exc:
+            logger.warning("RapidOCR unavailable: %s", exc)
+            _OCR_ENGINE = False
+    return _OCR_ENGINE if _OCR_ENGINE is not False else None
+
+
+def _ocr_pixmap_fast(page: fitz.Page, page_no: int, ocr_service_url: str = "", dpi: int = 96) -> tuple[list[TextLine], float]:
+    scale = 72.0 / float(dpi)
+    pix = page.get_pixmap(dpi=dpi, colorspace=fitz.csRGB, alpha=False)
+    frags: list[tuple[float, float, str, BBox, float]] = []
+    if ocr_service_url.strip():
+        ep = ocr_service_url.rstrip("/")
+        ep = ep if ep.endswith("/ocr") else f"{ep}/ocr"
+        try:
+            with httpx.Client(timeout=25.0) as client:
+                r = client.post(ep, files={"file": (f"p_{page_no}.png", pix.tobytes("png"), "image/png")})
+                r.raise_for_status()
+                for e in r.json().get("lines", []):
+                    if not (t := str(e.get("text", "")).strip()):
+                        continue
+                    if e.get("poly"):
+                        xs, ys = [float(p[0]) * scale for p in e["poly"]], [float(p[1]) * scale for p in e["poly"]]
+                        bb: BBox = (min(xs), min(ys), max(xs), max(ys))
+                    elif len(e.get("bbox", [])) == 4:
+                        b = e["bbox"]
+                        bb = (b[0] * scale, b[1] * scale, b[2] * scale, b[3] * scale)
+                    else:
+                        continue
+                    frags.append(((bb[1] + bb[3]) / 2.0, bb[0], t, bb, float(e.get("score", 0.95))))
+                lns = _cluster_rows(frags, page_no, y_tol=6.5)
+                return lns, round(sum(l.confidence for l in lns) / len(lns), 4) if lns else 1.0
+        except Exception as exc:
+            logger.warning("Remote OCR fallback on P%d: %s", page_no, exc)
+
     ocr = _get_local_ocr()
     if ocr is None:
         return [], 0.0
-
-    scale = 72.0 / float(dpi)
-    pil_img = Image.open(io.BytesIO(img_bytes)).convert("RGB")
-    img_np = np.array(pil_img)
-
-    try:
-        result, _ = ocr(img_np)
-    except Exception as exc:
-        logger.warning("Local RapidOCR failed on page %d: %s", page_no, exc)
-        return [], 0.0
-
-    if not result:
-        return [], 1.0
-
-    raw_items: list[tuple[float, float, str, BBox, float]] = []
-    for item in result:
-        if len(item) < 3:
-            continue
-        poly, text, score = item[0], str(item[1]).strip(), float(item[2])
-        if not text:
-            continue
-        xs = [float(pt[0]) * scale for pt in poly]
-        ys = [float(pt[1]) * scale for pt in poly]
-        bbox: BBox = (round(min(xs), 2), round(min(ys), 2), round(max(xs), 2), round(max(ys), 2))
-        raw_items.append((round(bbox[1] / 6.0) * 6.0, bbox[0], text, bbox, score))
-
-    raw_items.sort(key=lambda r: (r[0], r[1]))
-    lines: list[TextLine] = []
-    scores: list[float] = []
-    for idx, (_, _, text, bbox, score) in enumerate(raw_items, start=1):
-        scores.append(score)
-        lines.append(
-            TextLine(
-                line_id=f"P{page_no:02d}-L{idx:02d}",
-                page_no=page_no,
-                text=text,
-                bbox=bbox,
-                char_boxes=_estimate_char_boxes(text, bbox),
-                confidence=round(score, 4),
-            )
-        )
-    avg_conf = sum(scores) / len(scores) if scores else 1.0
-    return lines, round(avg_conf, 4)
-
-
-def _ocr_single_page_remote(
-    img_bytes: bytes,
-    page_no: int,
-    dpi: int,
-    ocr_service_url: str,
-) -> tuple[list[TextLine], float]:
-    scale = 72.0 / float(dpi)
-    endpoint = ocr_service_url.rstrip("/")
-    if not endpoint.endswith("/ocr"):
-        endpoint = f"{endpoint}/ocr"
-
-    try:
-        with httpx.Client(timeout=30.0) as client:
-            resp = client.post(
-                endpoint,
-                files={"file": (f"page_{page_no}.png", img_bytes, "image/png")},
-            )
-            resp.raise_for_status()
-            payload = resp.json()
-    except Exception as exc:
-        logger.warning("Remote OCR failed on page %d (%s), falling back to local RapidOCR.", page_no, exc)
-        return _ocr_single_page_local(img_bytes, page_no, dpi)
-
-    raw_lines = payload.get("lines", [])
-    raw_items: list[tuple[float, float, str, BBox, float]] = []
-    for entry in raw_lines:
-        text = str(entry.get("text", "")).strip()
-        if not text:
-            continue
-        score = float(entry.get("score", 0.95))
-        if "poly" in entry and entry["poly"]:
-            xs = [float(pt[0]) * scale for pt in entry["poly"]]
-            ys = [float(pt[1]) * scale for pt in entry["poly"]]
-            bbox: BBox = (round(min(xs), 2), round(min(ys), 2), round(max(xs), 2), round(max(ys), 2))
-        elif "bbox" in entry and len(entry["bbox"]) == 4:
-            b = entry["bbox"]
-            bbox = (round(b[0] * scale, 2), round(b[1] * scale, 2), round(b[2] * scale, 2), round(b[3] * scale, 2))
-        else:
-            continue
-        raw_items.append((round(bbox[1] / 6.0) * 6.0, bbox[0], text, bbox, score))
-
-    raw_items.sort(key=lambda r: (r[0], r[1]))
-    lines: list[TextLine] = []
-    scores: list[float] = []
-    for idx, (_, _, text, bbox, score) in enumerate(raw_items, start=1):
-        scores.append(score)
-        lines.append(
-            TextLine(
-                line_id=f"P{page_no:02d}-L{idx:02d}",
-                page_no=page_no,
-                text=text,
-                bbox=bbox,
-                char_boxes=_estimate_char_boxes(text, bbox),
-                confidence=round(score, 4),
-            )
-        )
-    avg_conf = sum(scores) / len(scores) if scores else 1.0
-    return lines, round(avg_conf, 4)
-
-
-def _detect_complex_table_page(lines: list[TextLine], avg_conf: float) -> bool:
-    if not lines:
-        return False
-    if avg_conf < 0.85:
-        return True
-    rows: list[list[TextLine]] = []
-    for ln in sorted(lines, key=lambda l: (l.bbox[1] + l.bbox[3]) / 2.0):
-        yc = (ln.bbox[1] + ln.bbox[3]) / 2.0
-        placed = False
-        for row in rows:
-            ryc = (row[0].bbox[1] + row[0].bbox[3]) / 2.0
-            if abs(yc - ryc) <= 8.0:
-                row.append(ln)
-                placed = True
-                break
-        if not placed:
-            rows.append([ln])
-    multi_col_rows = sum(1 for row in rows if len(row) >= 3)
-    return multi_col_rows >= 4
-
-
-def reconstruct_spatial_table(page: ParsedPage) -> str:
-    if not page.lines:
-        return ""
-    rows: list[list[TextLine]] = []
-    for ln in sorted(page.lines, key=lambda l: (l.bbox[1] + l.bbox[3]) / 2.0):
-        yc = (ln.bbox[1] + ln.bbox[3]) / 2.0
-        placed = False
-        for row in rows:
-            ryc = (row[0].bbox[1] + row[0].bbox[3]) / 2.0
-            if abs(yc - ryc) <= 7.5:
-                row.append(ln)
-                placed = True
-                break
-        if not placed:
-            rows.append([ln])
-
-    out_lines: list[str] = []
-    for row in rows:
-        row.sort(key=lambda l: l.bbox[0])
-        if len(row) >= 2:
-            cells = " | ".join(f"[{ln.line_id}] {ln.text}" for ln in row)
-            out_lines.append(f"| {cells} |")
-        else:
-            ln = row[0]
-            out_lines.append(f"[{ln.line_id}] {ln.text}")
-    return "\n".join(out_lines)
+    arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3)
+    with _OCR_LOCK:
+        result, _ = ocr(arr, use_cls=False)
+    for item in result or []:
+        if len(item) >= 3 and (txt := str(item[1]).strip()):
+            xs, ys = [float(pt[0]) * scale for pt in item[0]], [float(pt[1]) * scale for pt in item[0]]
+            bb = (min(xs), min(ys), max(xs), max(ys))
+            frags.append(((bb[1] + bb[3]) / 2.0, bb[0], txt, bb, float(item[2])))
+    lns = _cluster_rows(frags, page_no, y_tol=6.5)
+    return lns, round(sum(l.confidence for l in lns) / len(lns), 4) if lns else 1.0
 
 
 def _score_page_semantics(compact: str, page_no: int, total_pages: int) -> tuple[bool, bool, float]:
-    """
-    Zero-shot structural page analyzer:
-    Returns (is_blank_template, is_summary_page, data_density).
-    """
     if not compact.strip():
         return False, False, 0.0
-
-    blank_hits = sum(len(pat.findall(compact)) for pat in BLANK_TEMPLATE_PATTERNS)
-    generic_hits = sum(len(pat.findall(compact)) for pat in GENERIC_BOILERPLATE_PATTERNS)
-    concrete_hits = len(CONCRETE_DATA_RE.findall(compact))
-    colon_hits = compact.count("：") + compact.count(":")
-
-    # A page is an unfilled blank template if it has strong blank form markers and almost no concrete filled values
-    is_blank = (blank_hits >= 2 and concrete_hits <= 2) or (
-        "投标文件格式" in compact and concrete_hits <= 3
-    )
-    if generic_hits >= 1 and concrete_hits == 0:
-        is_blank = True
-
-    # A page is a high-value summary page (cover, announcement, key-terms front table, agreement header, signature page)
-    early_cutoff = max(6, min(22, int(total_pages * 0.15)))
-    is_summary = False
-    if not is_blank:
-        if page_no <= 3 or page_no >= max(1, total_pages - 1):
-            is_summary = True
-        elif page_no <= early_cutoff and (colon_hits >= 5 or concrete_hits >= 3 or "前附表" in compact or "公告" in compact or "协议书" in compact):
-            is_summary = True
-
-    density = round(min(6.0, concrete_hits * 0.8 + min(colon_hits, 8) * 0.25 - blank_hits * 1.5 - generic_hits * 1.2), 2)
-    return is_blank, is_summary, density
+    bh = sum(len(p.findall(compact)) for p in BLANK_TEMPLATE_PATTERNS)
+    gh = sum(len(p.findall(compact)) for p in GENERIC_BOILERPLATE_PATTERNS)
+    ch = len(CONCRETE_DATA_RE.findall(compact))
+    col = compact.count("：") + compact.count(":")
+    is_blank = (bh >= 2 and ch <= 1) or ("投标文件格式" in compact and ch <= 2) or (gh >= 1 and ch == 0)
+    cutoff = max(6, min(22, int(total_pages * 0.15)))
+    is_sum = not is_blank and (page_no <= 3 or page_no >= max(1, total_pages - 1) or (page_no <= cutoff and (col >= 5 or ch >= 3 or any(k in compact for k in ("前附表", "公告", "协议书")))))
+    return is_blank, is_sum, round(min(6.0, ch * 0.85 + min(col, 8) * 0.25 - bh * 1.4 - gh * 1.2), 2)
 
 
-def register_uploaded_pdf_lazy(
-    doc_id: str,
-    filename: str,
-    pdf_path: Path,
-) -> CachedDocument:
-    """
-    Phase 0 (Instant Upload, < 20ms, ZERO parsing/OCR compute wasted!):
-    Reads ONLY page count, page dimensions, and embedded PDF bookmarks.
-    Does NOT run text extraction, char-box parsing, or OCR during upload.
-    """
+def reconstruct_spatial_table(page: ParsedPage) -> str:
+    return "\n".join(f"| [{ln.line_id}] {ln.text} |" if " | " in ln.text else f"[{ln.line_id}] {ln.text}" for ln in page.lines)
+
+
+def register_uploaded_pdf_lazy(doc_id: str, filename: str, pdf_path: Path) -> CachedDocument:
     t0 = time.perf_counter()
     pdf = fitz.open(pdf_path)
-    total_pages = len(pdf)
-    pages: list[ParsedPage] = []
-    for idx in range(total_pages):
-        r = pdf[idx].rect
-        pages.append(
-            ParsedPage(
-                page_no=idx + 1,
-                width=float(r.width),
-                height=float(r.height),
-                source="unparsed",
-            )
-        )
-
-    toc: list[TocEntry] = []
-    try:
-        for level, title, pno in pdf.get_toc():
-            if title and 1 <= pno <= total_pages:
-                toc.append(TocEntry(title=title.strip(), page_no=pno, level=level))
-    except Exception:
-        pass
+    n = len(pdf)
+    pages = [ParsedPage(page_no=i + 1, width=float(r.width), height=float(r.height), source="unparsed") for i in range(n) for r in (pdf.page_cropbox(i),)]
+    toc = [TocEntry(title=t.strip(), page_no=p, level=lvl) for lvl, t, p in (pdf.get_toc() or []) if t and 1 <= p <= n]
     pdf.close()
-
-    elapsed_ms = int((time.perf_counter() - t0) * 1000)
-    stats = DocumentStats(
-        total_pages=total_pages,
-        parse_mode="lazy_unparsed",
-        upload_elapsed_ms=elapsed_ms,
-    )
-    return CachedDocument(
-        doc_id=doc_id,
-        filename=filename,
-        pdf_path=pdf_path,
-        stats=stats,
-        toc=toc,
-        pages=pages,
-        is_indexed=False,
-    )
+    return CachedDocument(doc_id=doc_id, filename=filename, pdf_path=pdf_path, stats=DocumentStats(total_pages=n, parse_mode="lazy_unparsed", upload_elapsed_ms=int((time.perf_counter() - t0) * 1000)), toc=toc, pages=pages, is_indexed=False)
 
 
-def ensure_page_lines_loaded(
-    doc: CachedDocument,
-    page_numbers: list[int],
-    ocr_service_url: str = "",
-    ocr_dpi: int = 170,
-) -> None:
-    """
-    Tier 2 On-Demand Fine-Grained Line & Char-Box Loader:
-    Extracts exact line_ids (`[Pxx-Lyy]`) and character bounding boxes ONLY for the requested
-    candidate pages (typically 6~18 pages out of 250!), avoiding 93%+ of `rawdict` & OCR work!
-    """
-    to_extract_digital: list[int] = []
-    to_extract_ocr: list[int] = []
-
-    for pno in sorted(set(page_numbers)):
-        if pno < 1 or pno > len(doc.pages):
-            continue
-        p = doc.pages[pno - 1]
-        if p.lines_loaded:
-            continue
-        if p.needs_ocr:
-            to_extract_ocr.append(pno)
-        else:
-            to_extract_digital.append(pno)
-
-    if not to_extract_digital and not to_extract_ocr:
-        return
-
+def ensure_page_lines_loaded(doc: CachedDocument, page_numbers: list[int], ocr_service_url: str = "", ocr_dpi: int = 96) -> bool:
+    targets = [p for p in sorted(set(page_numbers)) if 1 <= p <= len(doc.pages) and not doc.pages[p - 1].lines_loaded]
+    if not targets:
+        return False
+    new_ocr = False
     pdf = fitz.open(doc.pdf_path)
     try:
-        for pno in to_extract_digital:
+        for pno in targets:
             p = doc.pages[pno - 1]
-            p.lines = _extract_digital_lines(pdf[pno - 1], pno)
-            p.source = "digital"
-            p.lines_loaded = True
-            if not p.raw_text:
-                p.raw_text = "\n".join(ln.text for ln in p.lines)
+            if p.needs_ocr:
+                p.lines, p.avg_confidence = _ocr_pixmap_fast(pdf[pno - 1], pno, ocr_service_url, ocr_dpi)
+                p.source, p.lines_loaded, new_ocr = "ocr", True, True
+                p.is_complex_table = p.avg_confidence < 0.85 or sum(1 for l in p.lines if l.text.count(" | ") >= 2) >= 4
+                p.raw_text = "\n".join(l.text for l in p.lines)
                 p.compact_text = compact_cjk_text(p.raw_text)
-
-        if to_extract_ocr:
-            ocr_jobs: list[tuple[int, bytes]] = []
-            for pno in to_extract_ocr:
-                pix = pdf[pno - 1].get_pixmap(dpi=ocr_dpi)
-                ocr_jobs.append((pno, pix.tobytes("png")))
-
-            def _run_ocr(job: tuple[int, bytes]) -> tuple[int, list[TextLine], float]:
-                pno_j, img_b = job
-                if ocr_service_url.strip():
-                    lns, conf = _ocr_single_page_remote(img_b, pno_j, ocr_dpi, ocr_service_url)
-                else:
-                    lns, conf = _ocr_single_page_local(img_b, pno_j, ocr_dpi)
-                return pno_j, lns, conf
-
-            with ThreadPoolExecutor(max_workers=min(4, len(ocr_jobs))) as pool:
-                for pno_done, lines_done, avg_conf in pool.map(_run_ocr, ocr_jobs):
-                    p = doc.pages[pno_done - 1]
-                    p.lines = lines_done
-                    p.avg_confidence = avg_conf
-                    p.source = "ocr"
-                    p.is_complex_table = _detect_complex_table_page(lines_done, avg_conf)
-                    p.lines_loaded = True
-                    p.raw_text = "\n".join(ln.text for ln in lines_done)
+                p.is_blank_template, p.is_summary_page, p.data_density = _score_page_semantics(p.compact_text, pno, doc.stats.total_pages)
+            else:
+                p.lines, p.source, p.lines_loaded = _extract_digital_lines(pdf[pno - 1], pno), "digital", True
+                if not p.raw_text:
+                    p.raw_text = "\n".join(l.text for l in p.lines)
                     p.compact_text = compact_cjk_text(p.raw_text)
-                    is_blk, is_sum, dens = _score_page_semantics(p.compact_text, pno_done, doc.stats.total_pages)
-                    p.is_blank_template = is_blk
-                    p.is_summary_page = is_sum
-                    p.data_density = dens
-
-            doc.stats.ocr_processed_pages = sum(1 for p in doc.pages if p.source == "ocr" and p.lines_loaded)
-            doc.stats.complex_table_pages = sum(1 for p in doc.pages if p.is_complex_table)
+        doc.stats.ocr_processed_pages = sum(1 for p in doc.pages if p.source == "ocr" and p.lines_loaded)
+        doc.stats.complex_table_pages = sum(1 for p in doc.pages if p.is_complex_table)
     finally:
         pdf.close()
+    return new_ocr
 
 
-def format_annotated_page_window(doc: CachedDocument, page_no: int, line_ids: list[str] | None = None) -> str:
-    """Render a candidate page (or subset of lines) with [Pxx-Lyy] anchors for LLM grounding."""
-    p = doc.pages[page_no - 1]
-    if p.is_complex_table and p.lines:
-        return reconstruct_spatial_table(p)
-    target_lines = p.lines
-    if line_ids:
-        wanted = set(line_ids)
-        filtered = [ln for ln in p.lines if ln.line_id in wanted]
-        if filtered:
-            target_lines = filtered
-    return "\n".join(f"[{ln.line_id}] {ln.text}" for ln in target_lines)
-
-
-def _extract_printed_toc_and_sections(pages: list[ParsedPage]) -> tuple[list[TocEntry], list[str]]:
-    toc_entries: list[TocEntry] = []
-    section_outline: list[str] = []
-    total_pages = len(pages)
-
-    # 1. Check first 6 pages for printed Table of Contents lines ("第一章 招标公告 ..... 5")
-    for p in pages[: min(6, total_pages)]:
-        for raw_ln in p.compact_text.splitlines():
-            ln_s = raw_ln.strip()
-            if not ln_s:
-                continue
-            m = TOC_LINE_RE.match(ln_s)
-            if m:
-                title = m.group(1).strip()
-                target_p = int(m.group(2))
-                # Note: printed TOC page numbers sometimes have cover offset (e.g. printed page 5 is PDF page 5 or 6)
-                if 1 <= target_p <= total_pages:
-                    toc_entries.append(TocEntry(title=title, page_no=target_p, level=1))
-
-    # 2. Scan actual headings across all pages to build an accurate physical-page Section Map!
-    seen_headings: set[str] = set()
-    for p in pages:
-        for raw_ln in p.compact_text.splitlines()[:12]:
-            ln_s = raw_ln.strip()
-            if 3 <= len(ln_s) <= 46 and SECTION_HEADING_RE.match(ln_s):
-                # Deduplicate repeated running headers
-                norm_h = re.sub(r"\s+", "", ln_s)
-                if norm_h not in seen_headings:
-                    seen_headings.add(norm_h)
-                    section_outline.append(f"P{p.page_no}: {ln_s}")
-                    if len(section_outline) >= 60:
-                        break
-        if len(section_outline) >= 60:
+def _extract_toc_and_sections(pages: list[ParsedPage]) -> tuple[list[TocEntry], list[str], int]:
+    n = len(pages)
+    raw_toc: list[tuple[str, int]] = []
+    last_toc_phys = 0
+    for p in pages[: min(14, n)]:
+        if not p.compact_text:
+            continue
+        hits = 0
+        for ln in p.compact_text.splitlines():
+            if m := TOC_LINE_RE.match(ln.strip()):
+                tc, pp = re.sub(r"\s*\|\s*$", "", m.group(1)).strip(" .·…-|"), int(m.group(2))
+                if len(tc) >= 2 and 1 <= pp <= n:
+                    raw_toc.append((tc, pp))
+                    hits += 1
+        if hits >= 3 or (hits >= 1 and "目录" in p.compact_text[:40]):
+            last_toc_phys = max(last_toc_phys, p.page_no)
+        elif last_toc_phys > 0:
             break
 
-    return toc_entries, section_outline
+    offset = 0
+    if raw_toc:
+        early = [(re.sub(r"[\s\d\.、·…|]+", "", seg), pp) for t, pp in raw_toc[:16] if pp <= 15 for seg in (t, re.split(r"[一二三四五六七八九十]+[、.]", t)[-1])]
+        for p in pages[last_toc_phys : min(last_toc_phys + 35, n)]:
+            if p.compact_text:
+                hnorm = re.sub(r"[\s\d\.、·…|]+", "", p.compact_text)
+                hit = next((p.page_no - pp for kt, pp in early if len(kt) >= 3 and kt in hnorm and p.page_no >= pp), None)
+                if hit is not None:
+                    offset = hit
+                    break
+
+    toc_entries = [TocEntry(title=t, page_no=min(n, max(1, pp + offset)), level=1) for t, pp in raw_toc]
+    seen: set[str] = set()
+    outline: list[str] = []
+    for p in pages[last_toc_phys:]:
+        if not p.compact_text:
+            continue
+        for ln in p.compact_text.splitlines()[:10]:
+            ls = ln.strip()
+            if 3 <= len(ls) <= 46 and SECTION_HEADING_RE.match(ls) and not TOC_LINE_RE.match(ls):
+                if (nh := re.sub(r"\s+", "", ls)) not in seen:
+                    seen.add(nh)
+                    outline.append(f"P{p.page_no}: {ls}")
+                    break
+        if len(outline) >= 60:
+            break
+    for e in toc_entries:
+        if len(outline) < 75 and (nh := re.sub(r"\s+", "", e.title)) not in seen and any(k in e.title for k in ("第", "部分", "章", "专用", "协议", "保修", "缺陷", "价格", "违约", "附件")):
+            seen.add(nh)
+            outline.append(f"P{e.page_no}: {e.title}")
+    return toc_entries, outline, offset
 
 
-def _build_coarse_chunks(pages: list[ParsedPage], max_chars: int = 750) -> list[TextChunk]:
-    """
-    Build coarse retrieval chunks from fast page text WITH cross-page boundary stitching
-    so multi-row tables (like 投标人须知前附表) split across page breaks are never orphaned!
-    """
-    chunks: list[TextChunk] = []
-    current_section = ""
-
+def build_coarse_chunks(pages: list[ParsedPage], max_chars: int = 780) -> list[TextChunk]:
+    chunks, cur_sec, n = [], "", len(pages)
     for idx, page in enumerate(pages):
-        txt = page.raw_text.strip()
-        if not txt:
+        if not (txt := page.compact_text.strip()):
             continue
         lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
-        if not lines:
-            continue
-
-        # Update active section heading
+        toc_line_cnt = sum(1 for ln in lines if TOC_LINE_RE.match(ln))
+        is_toc_page = toc_line_cnt >= 4 or (page.page_no <= 14 and (toc_line_cnt >= 2 or ("目录" in txt[:30] and toc_line_cnt >= 1)))
         for ln in lines[:8]:
-            c_ln = compact_cjk_text(ln)
-            if 3 <= len(c_ln) <= 46 and SECTION_HEADING_RE.match(c_ln):
-                current_section = c_ln
-
-        # Split long dense pages into ~750-char overlapping paragraphs; keep normal pages whole
+            if 3 <= len(ln) <= 46 and SECTION_HEADING_RE.match(ln) and not TOC_LINE_RE.match(ln):
+                cur_sec = ln
         if len(txt) <= max_chars:
-            seg_texts = [txt]
+            segs = [txt]
         else:
-            seg_texts = []
-            buf: list[str] = []
-            buf_len = 0
+            segs, buf, blen = [], [], 0
             for ln in lines:
-                if buf_len + len(ln) > max_chars and buf:
-                    seg_texts.append("\n".join(buf))
-                    # Overlap last 3 lines to preserve table row key-value context
+                if blen + len(ln) > max_chars and buf:
+                    segs.append("\n".join(buf))
                     buf = buf[-3:]
-                    buf_len = sum(len(x) for x in buf)
+                    blen = sum(len(x) for x in buf)
                 buf.append(ln)
-                buf_len += len(ln)
+                blen += len(ln)
             if buf:
-                seg_texts.append("\n".join(buf))
-
-        for s_i, seg in enumerate(seg_texts, start=1):
-            c_seg = compact_cjk_text(seg)
-            is_blk, is_sum, dens = _score_page_semantics(c_seg, page.page_no, len(pages))
-            chunks.append(
-                TextChunk(
-                    chunk_id=f"P{page.page_no:03d}-C{s_i:02d}",
-                    page_no=page.page_no,
-                    secondary_page_no=None,
-                    text=seg,
-                    compact_text=c_seg,
-                    section_title=current_section,
-                    is_blank_template=is_blk or page.is_blank_template,
-                    is_summary_zone=is_sum or page.is_summary_page,
-                    data_density=dens,
-                )
-            )
-
-        # Cross-page boundary stitch chunk (tail 5 lines of Page N + head 7 lines of Page N+1)
-        if idx + 1 < len(pages) and pages[idx + 1].raw_text.strip():
-            nxt_page = pages[idx + 1]
-            if not page.is_blank_template and not nxt_page.is_blank_template:
-                nxt_lines = [ln.strip() for ln in nxt_page.raw_text.splitlines() if ln.strip()]
-                if lines and nxt_lines:
-                    bridge_txt = "\n".join(lines[-5:] + nxt_lines[:7])
-                    c_bridge = compact_cjk_text(bridge_txt)
-                    _, is_sum_b, dens_b = _score_page_semantics(c_bridge, page.page_no, len(pages))
-                    chunks.append(
-                        TextChunk(
-                            chunk_id=f"P{page.page_no:03d}-BRIDGE-{nxt_page.page_no:03d}",
-                            page_no=page.page_no,
-                            secondary_page_no=nxt_page.page_no,
-                            text=bridge_txt,
-                            compact_text=c_bridge,
-                            section_title=current_section,
-                            is_blank_template=False,
-                            is_summary_zone=is_sum_b or page.is_summary_page or nxt_page.is_summary_page,
-                            data_density=dens_b,
-                        )
-                    )
+                segs.append("\n".join(buf))
+        for s_i, seg in enumerate(segs, start=1):
+            ib, isum, dens = _score_page_semantics(seg, page.page_no, n)
+            chunks.append(TextChunk(f"P{page.page_no:03d}-C{s_i:02d}", page.page_no, None, seg, seg, cur_sec, ib or page.is_blank_template or is_toc_page, (isum or page.is_summary_page) and not is_toc_page, dens))
+        if idx + 1 < n and pages[idx + 1].compact_text.strip() and not page.is_blank_template and not pages[idx + 1].is_blank_template:
+            nxt = pages[idx + 1]
+            if nlines := [ln.strip() for ln in nxt.compact_text.splitlines() if ln.strip()]:
+                br = "\n".join(lines[-5:] + nlines[:7])
+                _, isb, db = _score_page_semantics(br, page.page_no, n)
+                chunks.append(TextChunk(f"P{page.page_no:03d}-BRIDGE-{nxt.page_no:03d}", page.page_no, nxt.page_no, br, br, cur_sec, False, isb or page.is_summary_page or nxt.is_summary_page, db))
     return chunks
 
 
-def ensure_document_indexed(
-    doc: CachedDocument,
-    ocr_service_url: str = "",
-    progress_cb: Callable[[str], None] | None = None,
-) -> CachedDocument:
-    """
-    Tier 1 Coarse Document Indexing (Runs ONCE on first Extract or Field Discovery, NEVER on upload!):
-    - Digital pages: ultra-fast C++ `page.get_text("text")` (< 40ms for 250 pages! No `rawdict` overhead).
-    - Scanned pages: accurately distinguishes real raster-image scanned pages from sparse digital divider pages.
-      - In hybrid PDFs (mostly digital), OCRs only high-priority scanned pages (head/tail/attachments <= 12 pages) upfront and defers others on demand.
-      - In pure/mostly scanned PDFs, runs batched OCR across scanned pages so full-document search works reliably.
-    """
+def refresh_document_chunks(doc: CachedDocument) -> None:
+    doc.chunks = build_coarse_chunks(doc.pages)
+    doc.bm25_index = None
+
+
+def ensure_document_indexed(doc: CachedDocument, ocr_service_url: str = "", progress_cb: Callable[[str], None] | None = None) -> CachedDocument:
     if doc.is_indexed:
         return doc
-
     t0 = time.perf_counter()
     pdf = fitz.open(doc.pdf_path)
-    total_pages = len(pdf)
-    digital_count = 0
-    ocr_needed_pages: list[int] = []
-
+    n, digital_count, ocr_needed = len(pdf), 0, []
     try:
-        for idx in range(total_pages):
-            page = pdf[idx]
-            pno = idx + 1
-            p_model = doc.pages[idx]
-            raw_txt = unicodedata.normalize("NFC", page.get_text("text")).strip()
-            img_ratio = _page_large_image_ratio(page)
-
-            # Accurate scanned-page check: MUST actually have a substantial raster image or garbled font encoding!
-            # Sparse digital divider pages ("第一卷", "第四章 合同条款及格式") have img_ratio == 0 and are NOT scanned!
-            needs_ocr = (
-                _is_garbled(raw_txt)
-                or (len(raw_txt) < 25 and img_ratio >= 0.18)
-                or (img_ratio >= 0.55 and len(raw_txt) < 110)
-            )
-
-            if not needs_ocr:
-                p_model.source = "digital"
-                p_model.needs_ocr = False
-                p_model.raw_text = raw_txt
-                p_model.compact_text = compact_cjk_text(raw_txt)
-                is_blk, is_sum, dens = _score_page_semantics(p_model.compact_text, pno, total_pages)
-                p_model.is_blank_template = is_blk
-                p_model.is_summary_page = is_sum
-                p_model.data_density = dens
+        for idx in range(n):
+            page, pm = pdf[idx], doc.pages[idx]
+            raw_txt = page.get_text("text").strip()
+            needs = False if (len(raw_txt) >= 110 and not _is_garbled(raw_txt)) else _needs_ocr_check(raw_txt, _page_large_image_ratio(page))
+            if not needs:
+                pm.source, pm.needs_ocr, pm.raw_text = "digital", False, raw_txt
+                pm.compact_text = compact_cjk_text(raw_txt)
+                pm.is_blank_template, pm.is_summary_page, pm.data_density = _score_page_semantics(pm.compact_text, idx + 1, n)
                 digital_count += 1
             else:
-                p_model.source = "ocr"
-                p_model.needs_ocr = True
-                ocr_needed_pages.append(pno)
+                pm.source, pm.needs_ocr = "ocr", True
+                ocr_needed.append(idx + 1)
     finally:
         pdf.close()
 
-    # Zero-waste OCR policy:
-    # - Predominantly digital/hybrid PDFs (digital_count >= 40% of pages): do NOT run upfront OCR during indexing!
-    #   Scanned attachment pages are OCR'd strictly on demand when selected by TOC/candidate retrieval.
-    # - Predominantly scanned PDFs (digital_count < 40% of pages): batch OCR scanned pages now so full-text retrieval works.
-    if ocr_needed_pages and digital_count < total_pages * 0.4:
-        pages_to_ocr_now = ocr_needed_pages if len(ocr_needed_pages) <= 40 else sorted(
-            {p for p in ocr_needed_pages if p <= 20 or p >= max(1, total_pages - 5)}
-        )
-        if pages_to_ocr_now:
-            if progress_cb:
-                progress_cb(f"检测到扫描版文档（{len(ocr_needed_pages)} 页扫描图像），正在按需并发识别 {len(pages_to_ocr_now)} 页...")
-            ensure_page_lines_loaded(doc, pages_to_ocr_now, ocr_service_url=ocr_service_url)
+    if ocr_needed and digital_count < n * 0.4:
+        if len(ocr_needed) <= 10:
+            ensure_page_lines_loaded(doc, ocr_needed, ocr_service_url)
+        else:
+            body_cnt, seen_toc = 0, False
+            for pno in ocr_needed[: min(16, len(ocr_needed))]:
+                if progress_cb:
+                    progress_cb(f"正在渐进扫描前序骨架页 P{pno}/{n}...")
+                ensure_page_lines_loaded(doc, [pno], ocr_service_url)
+                ct = doc.pages[pno - 1].compact_text
+                if "目录" in ct[:40] or sum(1 for ln in ct.splitlines() if TOC_LINE_RE.match(ln.strip())) >= 2:
+                    seen_toc, body_cnt = True, 0
+                elif seen_toc and len(ct) >= 60:
+                    body_cnt += 1
+                    if body_cnt >= 3:
+                        break
+                elif not seen_toc and pno >= 6 and body_cnt >= 2:
+                    break
+                elif pno >= 2 and len(ct) >= 120 and "说明" not in ct[:20]:
+                    body_cnt += 1
+            ensure_page_lines_loaded(doc, [ocr_needed[-1]], ocr_service_url)
 
-    printed_toc, section_outline = _extract_printed_toc_and_sections(doc.pages)
-    if not doc.toc and printed_toc:
-        doc.toc = printed_toc
-
-    # Build DocumentProfile (Zero-Shot Global Document Skeleton)
-    opening_snippets: list[str] = []
-    for p in doc.pages[: min(8, total_pages)]:
-        if p.compact_text and len(opening_snippets) < 4:
-            opening_snippets.append(f"[第{p.page_no}页]\n{p.compact_text[:550]}")
-
-    golden_pages = [p.page_no for p in doc.pages if p.is_summary_page and not p.is_blank_template][:14]
-    template_pages = {p.page_no for p in doc.pages if p.is_blank_template}
-
-    doc.profile = DocumentProfile(
-        opening_preview="\n\n".join(opening_snippets),
-        section_outline=section_outline,
-        golden_pages=golden_pages,
-        template_pages=template_pages,
-    )
-
-    doc.chunks = _build_coarse_chunks(doc.pages)
+    ptoc, outline, offset = _extract_toc_and_sections(doc.pages)
+    if not doc.toc and ptoc:
+        doc.toc = ptoc
+    opening = [f"[第{p.page_no}页]\n{p.compact_text[:550]}" for p in doc.pages[: min(15, n)] if p.compact_text and not TOC_LINE_RE.match((p.compact_text.splitlines() or [""])[0].strip())][:4]
+    doc.profile = DocumentProfile(opening_preview="\n\n".join(opening), section_outline=outline, golden_pages=[p.page_no for p in doc.pages if p.is_summary_page and not p.is_blank_template][:14], template_pages={p.page_no for p in doc.pages if p.is_blank_template}, toc_page_offset=offset)
+    refresh_document_chunks(doc)
     doc.is_indexed = True
-
-    elapsed_ms = int((time.perf_counter() - t0) * 1000)
-    doc.stats.parse_mode = "indexed"
-    doc.stats.digital_pages = digital_count
-    doc.stats.ocr_pages = len(ocr_needed_pages)
+    doc.stats.parse_mode, doc.stats.digital_pages, doc.stats.ocr_pages = "indexed", digital_count, len(ocr_needed)
     doc.stats.ocr_processed_pages = sum(1 for p in doc.pages if p.source == "ocr" and p.lines_loaded)
     doc.stats.complex_table_pages = sum(1 for p in doc.pages if p.is_complex_table)
-    doc.stats.parse_elapsed_ms = elapsed_ms
+    doc.stats.parse_elapsed_ms = int((time.perf_counter() - t0) * 1000)
     return doc
 
 
-# Backwards-compatible helper for direct full parse in unit tests
-def parse_pdf_document(
-    doc_id: str,
-    filename: str,
-    pdf_path: Path,
-    ocr_service_url: str = "",
-    ocr_dpi: int = 170,
-) -> CachedDocument:
-    doc = register_uploaded_pdf_lazy(doc_id, filename, pdf_path)
-    ensure_document_indexed(doc, ocr_service_url=ocr_service_url)
-    return doc
-
-
-async def refine_complex_scanned_page(
-    doc: CachedDocument,
-    page: ParsedPage,
-    model_cfg: ModelConfig,
-) -> str | None:
+async def refine_complex_scanned_page(doc: CachedDocument, page: ParsedPage, model_cfg: ModelConfig) -> str | None:
     if page.refined_markdown:
         return page.refined_markdown
-
-    ensure_page_lines_loaded(doc, [page.page_no], ocr_service_url=model_cfg.ocr_service_url)
+    ensure_page_lines_loaded(doc, [page.page_no], model_cfg.ocr_service_url)
     mode = model_cfg.complex_table_mode
-
     if mode in ("auto", "vl") and model_cfg.vl_base_url.strip():
         try:
             pdf = fitz.open(doc.pdf_path)
             try:
-                pix = pdf[page.page_no - 1].get_pixmap(dpi=200)
-                b64 = base64.b64encode(pix.tobytes("png")).decode("utf-8")
+                b64 = base64.b64encode(pdf[page.page_no - 1].get_pixmap(dpi=160).tobytes("png")).decode("utf-8")
             finally:
                 pdf.close()
-
             url = model_cfg.vl_base_url.rstrip("/")
-            if not url.endswith("/chat/completions"):
-                url = f"{url}/chat/completions"
-            headers = {"Content-Type": "application/json"}
-            if model_cfg.vl_api_key:
-                headers["Authorization"] = f"Bearer {model_cfg.vl_api_key}"
-
-            payload = {
-                "model": model_cfg.vl_model,
-                "temperature": 0.0,
-                "max_tokens": 2048,
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": "请将本页文档内容（尤其是报价表、明细表、印章附近文字）高保真转为清晰的中文 Markdown 表格和文本，严禁遗漏或修改任何数字与金额。",
-                            },
-                            {
-                                "type": "image_url",
-                                "image_url": {"url": f"data:image/png;base64,{b64}"},
-                            },
-                        ],
-                    }
-                ],
-            }
+            url = url if url.endswith("/chat/completions") else f"{url}/chat/completions"
+            headers = {"Content-Type": "application/json", **({"Authorization": f"Bearer {model_cfg.vl_api_key}"} if model_cfg.vl_api_key else {})}
+            payload = {"model": model_cfg.vl_model, "temperature": 0.0, "max_tokens": 2048, "messages": [{"role": "user", "content": [{"type": "text", "text": "请将本页表格与印章附近文字高保真转为中文 Markdown，严禁修改任何数字与金额。"}, {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}}]}]}
             async with httpx.AsyncClient(timeout=45.0) as client:
-                resp = await client.post(url, json=payload, headers=headers)
-                resp.raise_for_status()
-                content = resp.json()["choices"][0]["message"]["content"]
-                if content and content.strip():
-                    page.refined_markdown = content.strip()
-                    return page.refined_markdown
+                r = await client.post(url, json=payload, headers=headers)
+                r.raise_for_status()
+                if md := r.json()["choices"][0]["message"]["content"].strip():
+                    page.refined_markdown = md
+                    return md
         except Exception as exc:
-            logger.warning("VL complex table refiner failed on P%d: %s", page.page_no, exc)
+            logger.warning("VL refiner fallback on P%d: %s", page.page_no, exc)
 
     if mode in ("auto", "mineru") and model_cfg.mineru_url.strip():
         try:
-            src_pdf = fitz.open(doc.pdf_path)
-            mini_pdf = fitz.open()
+            src, mini = fitz.open(doc.pdf_path), fitz.open()
             try:
-                mini_pdf.insert_pdf(src_pdf, from_page=page.page_no - 1, to_page=page.page_no - 1)
-                mini_bytes = mini_pdf.tobytes()
+                mini.insert_pdf(src, from_page=page.page_no - 1, to_page=page.page_no - 1)
+                mbytes = mini.tobytes()
             finally:
-                mini_pdf.close()
-                src_pdf.close()
-
-            endpoint = model_cfg.mineru_url.rstrip("/")
+                mini.close()
+                src.close()
             async with httpx.AsyncClient(timeout=60.0) as client:
-                resp = await client.post(
-                    endpoint,
-                    files={"file": (f"page_{page.page_no}.pdf", mini_bytes, "application/pdf")},
-                    data={"tier": "basic"},
-                )
-                resp.raise_for_status()
-                data = resp.json()
-                md = data.get("markdown") or data.get("md_content") or data.get("content") or ""
-                if md and str(md).strip():
-                    page.refined_markdown = str(md).strip()
-                    return page.refined_markdown
+                r = await client.post(model_cfg.mineru_url.rstrip("/"), files={"file": (f"p_{page.page_no}.pdf", mbytes, "application/pdf")}, data={"tier": "basic"})
+                r.raise_for_status()
+                d = r.json()
+                if md := str(d.get("markdown") or d.get("md_content") or d.get("content") or "").strip():
+                    page.refined_markdown = md
+                    return md
         except Exception as exc:
-            logger.warning("MinerU single-page fallback failed on P%d: %s", page.page_no, exc)
+            logger.warning("MinerU fallback on P%d: %s", page.page_no, exc)
 
-    spatial = reconstruct_spatial_table(page)
-    page.refined_markdown = spatial
-    return spatial
+    page.refined_markdown = reconstruct_spatial_table(page)
+    return page.refined_markdown
